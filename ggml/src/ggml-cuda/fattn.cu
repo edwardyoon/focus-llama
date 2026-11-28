@@ -592,7 +592,8 @@ static bool ggml_cuda_fattn_mma_use_q(const int cc, const ggml_tensor * dst) {
     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !ampere_mma_available(cc)) {
         return false;
     }
-    if (K->type != V->type || (K->type != GGML_TYPE_Q4_0 && K->type != GGML_TYPE_Q8_0)) {
+    if (K->type != V->type ||
+            (K->type != GGML_TYPE_Q4_0 && K->type != GGML_TYPE_Q5_0 && K->type != GGML_TYPE_Q8_0)) {
         return false;
     }
     if (K->ne[0] != V->ne[0] || (K->ne[0] != 128 && K->ne[0] != 256 && K->ne[0] != 512)) {
@@ -679,6 +680,8 @@ static void ggml_cuda_flash_attn_ext_mma_q(ggml_backend_cuda_context & ctx, ggml
 
     if (K->type == GGML_TYPE_Q8_0) {
         ggml_cuda_flash_attn_ext_mma_q_switch_D<GGML_TYPE_Q8_0>(ctx, dst, ncols2);
+    } else if (K->type == GGML_TYPE_Q5_0) {
+        ggml_cuda_flash_attn_ext_mma_q_switch_D<GGML_TYPE_Q5_0>(ctx, dst, ncols2);
     } else {
         GGML_ASSERT(K->type == GGML_TYPE_Q4_0);
         ggml_cuda_flash_attn_ext_mma_q_switch_D<GGML_TYPE_Q4_0>(ctx, dst, ncols2);

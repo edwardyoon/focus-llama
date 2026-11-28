@@ -529,7 +529,7 @@ template<ggml_type type_KV, int stride_tile, int nwarps, int nbatch_fa, bool oob
 static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_q(
         const char * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
         const int k0, const int k_VKQ_0, const int i_sup) {
-    static_assert(type_KV == GGML_TYPE_Q4_0 || type_KV == GGML_TYPE_Q8_0, "unsupported type_KV");
+    static_assert(type_KV == GGML_TYPE_Q4_0 || type_KV == GGML_TYPE_Q5_0 || type_KV == GGML_TYPE_Q8_0, "unsupported type_KV");
     constexpr int warp_size    = ggml_cuda_get_physical_warp_size();
     constexpr int h2_per_chunk = 4;
     const int chunks_per_row = D2 / h2_per_chunk;
@@ -552,6 +552,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_q(
             const int    e0  = 2*(k0 + k*h2_per_chunk);
             if constexpr (type_KV == GGML_TYPE_Q8_0) {
                 dequantize_V_q8_0<half, 8>(row, tmp, e0);
+            } else if constexpr (type_KV == GGML_TYPE_Q5_0) {
+                // 8-element chunk fits one 32-element block, same as Q4_0
+                dequantize_V_q5_0<half, 4>(row, tmp + 0, e0 + 0);
+                dequantize_V_q5_0<half, 4>(row, tmp + 2, e0 + 4);
             } else {
                 dequantize_V_q4_0<half, 4>(row, tmp + 0, e0 + 0);
                 dequantize_V_q4_0<half, 4>(row, tmp + 2, e0 + 4);
@@ -2439,11 +2443,16 @@ extern DECL_FATTN_MMA_F16_CASE(320, 256,  1, 32);
 DECL_FATTN_MMA_Q_CASE_ALL_NCOLS(128, 128, GGML_TYPE_Q4_0)
 DECL_FATTN_MMA_Q_CASE_ALL_NCOLS(256, 256, GGML_TYPE_Q4_0)
 DECL_FATTN_MMA_Q_CASE_ALL_NCOLS(512, 512, GGML_TYPE_Q4_0)
+DECL_FATTN_MMA_Q_CASE_ALL_NCOLS(128, 128, GGML_TYPE_Q5_0)
+DECL_FATTN_MMA_Q_CASE_ALL_NCOLS(256, 256, GGML_TYPE_Q5_0)
+DECL_FATTN_MMA_Q_CASE_ALL_NCOLS(512, 512, GGML_TYPE_Q5_0)
 DECL_FATTN_MMA_Q_CASE_ALL_NCOLS(128, 128, GGML_TYPE_Q8_0)
 DECL_FATTN_MMA_Q_CASE_ALL_NCOLS(256, 256, GGML_TYPE_Q8_0)
 DECL_FATTN_MMA_Q_CASE_ALL_NCOLS(512, 512, GGML_TYPE_Q8_0)
 extern DECL_FATTN_MMA_Q_CASE(128, 128, 8, 1, GGML_TYPE_Q4_0);
 extern DECL_FATTN_MMA_Q_CASE(256, 256, 8, 1, GGML_TYPE_Q4_0);
+extern DECL_FATTN_MMA_Q_CASE(128, 128, 8, 1, GGML_TYPE_Q5_0);
+extern DECL_FATTN_MMA_Q_CASE(256, 256, 8, 1, GGML_TYPE_Q5_0);
 extern DECL_FATTN_MMA_Q_CASE(128, 128, 8, 1, GGML_TYPE_Q8_0);
 extern DECL_FATTN_MMA_Q_CASE(256, 256, 8, 1, GGML_TYPE_Q8_0);
 extern DECL_FATTN_MMA_F16_CASE(320, 256,  2, 32);
