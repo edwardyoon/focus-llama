@@ -2112,7 +2112,7 @@ private:
         const int n_ctx_train = llama_model_n_ctx_train(model_tgt);
 
         {
-            // note: the capping itself is done in n_ctx_slot(), here we only report it
+            // note: the per-slot capping is done in n_ctx_slot(), here we only report it
             const int n_ctx_seq = llama_n_ctx_seq(ctx_tgt);
 
             if (params_base.kv_unified_per_slot > 0) {
@@ -2133,7 +2133,12 @@ private:
                 std::min(n_ctx_seq, params_base.kv_unified_per_slot) : n_ctx_seq;
 
             if (n_ctx_capped > n_ctx_train) {
-                SRV_WRN("the slot context (%d) exceeds the training context of the model (%d) - capping\n",
+                // (2026-11-29) No longer capping at the training context: the
+                // decoupled-KV design lets the logical window (-c) run beyond
+                // the model's training context (RoPE extrapolation), with the
+                // physical buffer (--kv-cache-size) as the real capacity limit.
+                // INFO, not WARN - this is the expected decoupled-KV config.
+                SRV_INF("the slot context (%d) exceeds the training context of the model (%d) - running beyond training context (decoupled-KV, physical buffer is the capacity limit)\n",
                         n_ctx_capped, n_ctx_train);
             }
         }
@@ -8271,7 +8276,17 @@ private:
         });
     }
 
-    // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model
+    // context size of a single slot, capped by --kv-unified-per-slot.
+    // (2026-11-29) The training-context cap (n_ctx_train) was removed: in the
+    // decoupled-KV design the logical window (-c) is meant to exceed both the
+    // physical buffer (--kv-cache-size) and the model's training context, with
+    // kv-offload holes keeping the resident cells inside the buffer. The
+    // physical buffer is the real capacity limit, enforced by
+    // reject_if_over_buffer (503, actual resident usage) and the decode-side
+    // buffer-cap stop. Capping the slot at n_ctx_train made the prefill
+    // rejection in pre_decode() fire on the raw logical token count vs the
+    // training context, 400-rejecting requests the physical buffer could
+    // actually serve (2026-11-29: 263433 > 262144 400-loop).
     int n_ctx_slot() const {
         int res = llama_n_ctx_seq(ctx_tgt);
 
@@ -8279,7 +8294,7 @@ private:
             res = std::min(res, params_base.kv_unified_per_slot);
         }
 
-        return std::min(res, llama_model_n_ctx_train(model_tgt));
+        return res;
     }
 
     server_response_reader get_response_reader() {
