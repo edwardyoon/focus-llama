@@ -430,6 +430,79 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
 #endif // !defined(GGML_USE_MUSA)
 }
 
+// First failed condition of the VEC sparse gate (nullptr = all pass).
+// Shared by the gate and the journal so the dense fallback carries its reason.
+// Re-applied after the #32901 sync (3e035efd4) deleted it together with the
+// VEC kernel's use_sparse variant and the da_sparse[VEC] journal sites.
+const char * ggml_cuda_flash_attn_ext_vec_sparse_fail(const ggml_tensor * dst) {
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * mask = dst->src[3];
+
+    float max_bias = 0.0f;
+    float logit_softcap = 0.0f;
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+
+    const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+
+    if (n_kv_max <= 0) {
+        return "n_kv_max=0";
+    }
+    if (mask == nullptr) {
+        return "no mask";
+    }
+    if (max_bias != 0.0f) {
+        return "max_bias!=0";
+    }
+    if (logit_softcap != 0.0f) {
+        return "logit_softcap!=0";
+    }
+    if (Q->ne[1] != 1) {
+        static thread_local char buf[128];
+        snprintf(buf, sizeof(buf), "Q->ne[1]=%lld (multi-token batch)", (long long) Q->ne[1]);
+        return buf;
+    }
+    if (Q->ne[3] != 1) {
+        return "Q->ne[3]!=1";
+    }
+    if (mask->ne[0] != K->ne[1]) {
+        return "mask->ne[0]!=K->ne[1]";
+    }
+    if (mask->ne[1] < Q->ne[1]) {
+        return "mask->ne[1]<Q->ne[1]";
+    }
+    if (mask->ne[2] != 1) {
+        return "mask->ne[2]!=1";
+    }
+    const int     kv_pct = sparse_gate_threshold_pct();
+    const int64_t kv_min = kv_min_rows(n_kv_max, kv_pct);
+    if (K->ne[1] < kv_min) {
+        static thread_local char buf[128];
+        // Omit the live K->ne[1] (it grows per step, which would defeat the
+        // journal's reason-based dedup); it is already in the DENSE log prefix.
+        snprintf(buf, sizeof(buf), "KV < min_kv(%d,%d%%)=%lld",
+                 n_kv_max, kv_pct, (long long) kv_min);
+        return buf;
+    }
+    return nullptr;
+}
+
+// Vector-kernel sparse gate (n_kv_max): single-token decode gathers the compact finite KV
+// rows instead of scanning the whole cache. Unlike the MMA path it needs no tensor cores, so
+// only NVIDIA (for the compact_mask kernel) is required. Sparse is only worth it when we read
+// at most sparse_gate_threshold_pct% of the KV (default 50, tunable via --sparse-gate-threshold);
+// the VEC kernel otherwise has no extra gather overhead.
+bool ggml_cuda_flash_attn_ext_vec_shall_use_sparse(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(ctx, dst);
+    return false;
+#else
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_flash_attn_ext_vec_sparse_fail(dst) == nullptr;
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+}
+
 template <int DKQ, int DV, int ncols2, ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
