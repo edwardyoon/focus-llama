@@ -502,10 +502,12 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
 
 // Load a K/V tile of quantized data (q4_0/q5_0/q8_0) into the f16 tile, dequantizing on the fly.
 // KV and stride_KV are in bytes, k0 and D2 are in half2 units (element offset / number of rows).
+// indices (kv_rows cell list, nullable): the K/V row of mask column c; null reads positionally.
 template<ggml_type type_KV, int stride_tile, int nwarps, int nbatch_fa, bool oob_check>
 static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_q(
         const char * const __restrict__ KV, half2 * const __restrict__ tile_KV,
-        const int D2, const int stride_KV, const int k0, const int k_VKQ_0, const int i_sup) {
+        const int D2, const int stride_KV, const int k0, const int k_VKQ_0, const int i_sup,
+        const int32_t * const __restrict__ indices) {
     static_assert(type_KV == GGML_TYPE_Q4_0 || type_KV == GGML_TYPE_Q5_0 || type_KV == GGML_TYPE_Q8_0, "unsupported type_KV");
     constexpr int warp_size    = ggml_cuda_get_physical_warp_size();
     constexpr int h2_per_chunk = 4;
@@ -524,8 +526,17 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_q(
         const int k = c % chunks_per_row;
 
         half2 tmp[h2_per_chunk] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+        int64_t i_KV = -1;
         if (!oob_check || i < i_sup) {
-            const char * row = KV + int64_t(k_VKQ_0 + i)*stride_KV;
+            // kv_rows: mask column c maps through the cell list to the physical K/V row.
+            // A negative entry is list padding: skip the read and keep the zero fill -
+            // clamping to row 0 would dequantize an unused/evicted cell, and a garbage
+            // scale there still poisons the MMA (0 * NaN = NaN). Without kv_rows the row
+            // is the column position - the original behavior.
+            i_KV = indices ? (int64_t) indices[k_VKQ_0 + i] : (int64_t) (k_VKQ_0 + i);
+        }
+        if (i_KV >= 0) {
+            const char * row = KV + i_KV*stride_KV;
             const int    e0  = 2*(k0 + k*h2_per_chunk);
             if constexpr (type_KV == GGML_TYPE_Q8_0) {
                 dequantize_V_q8_0<half, 8>(row, tmp, e0);
@@ -639,7 +650,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             const int k0_diff = min(k0_stop, DKQ/2) - k0_start; // Only load the real head size from global memory.
             if constexpr (is_quant_KV) {
                 flash_attn_ext_f16_load_tile_q<type_KV, stride_tile_K, nwarps, nbatch_fa, oob_check>
-                    ((const char *) K_h2, tile_K, k0_diff, stride_K, k0_start, k_VKQ_0, k_VKQ_sup);
+                    ((const char *) K_h2, tile_K, k0_diff, stride_K, k0_start, k_VKQ_0, k_VKQ_sup, indices);
             } else {
                 constexpr bool use_cp_async = nstages == 1;
                 flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
@@ -997,7 +1008,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             if (!V_is_K_view || i0_stop > 2*nbatch_K2) {
                 if constexpr (is_quant_KV) {
                     flash_attn_ext_f16_load_tile_q<type_KV, stride_tile_V, nwarps, nbatch_fa, oob_check>
-                        ((const char *) V_h2, tile_V, i0_diff/2, stride_V, i0_start/2, k_VKQ_0, k_VKQ_sup);
+                        ((const char *) V_h2, tile_V, i0_diff/2, stride_V, i0_start/2, k_VKQ_0, k_VKQ_sup, indices);
                 } else {
                     constexpr bool use_cp_async = nstages == 1;
                     flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_V, half2>
@@ -2218,8 +2229,15 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
             // failure reason if it failed, so the journal shows why sparse is off
             // (the old "no sparse kernel variant" hid the KV < min_kv cause).
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-            const char * mma_fail = ggml_cuda_flash_attn_ext_mma_f16_sparse_fail(cc, dst, ncols1, ncols2);
-            const char * variant_fail = mma_fail ? mma_fail : "no sparse kernel variant for this batch";
+            const char * variant_fail;
+            if (type_K != GGML_TYPE_F16) {
+                // mma_q: quant KV dequantizes in-tile and reads rows through the kv_rows
+                // cell list (dense, no gather) - the DA sparse gate does not apply.
+                variant_fail = "mma_q quant KV - dense";
+            } else {
+                const char * mma_fail = ggml_cuda_flash_attn_ext_mma_f16_sparse_fail(cc, dst, ncols1, ncols2);
+                variant_fail = mma_fail ? mma_fail : "no sparse kernel variant for this batch";
+            }
 #else
             const char * variant_fail = "no sparse kernel variant (non-NVIDIA)";
 #endif

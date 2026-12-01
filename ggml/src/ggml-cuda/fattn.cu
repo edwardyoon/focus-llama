@@ -217,6 +217,9 @@ void ggml_cuda_fattn_sparse_gate_log(const char * path, bool use_sparse, ggml_te
     const ggml_tensor * K = dst->src[1];
     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
     const int64_t kv_rows  = K->ne[1];
+    // kv_rows cell-list length (src[5]): the physical rows the kernel iterates. LIST < KV
+    // means holes - rows the kernel does not read (both paths read through the list).
+    const int64_t kv_list  = dst->src[5] ? dst->src[5]->ne[0] : -1;
     if (!fail) {
         fail = "gate"; // e.g. dense on a non-NVIDIA device: all conditions pass, the gate still fails
     }
@@ -263,6 +266,7 @@ void ggml_cuda_fattn_sparse_gate_log(const char * path, bool use_sparse, ggml_te
         int32_t  max_bound  = 0;
         int32_t  last_bound = 0;
         int64_t  last_kv    = 0;
+        int64_t  last_list  = -1;
         char     dense_fail[64] = {0};
     };
     static GateCounter cnt[2]; // [0]=VEC, [1]=MMA
@@ -272,11 +276,11 @@ void ggml_cuda_fattn_sparse_gate_log(const char * path, bool use_sparse, ggml_te
         if (c.active && now - c.t0 >= std::chrono::seconds(5) &&
             (c.n_sparse > 0 || c.max_bound > 0)) {
             const double secs = std::chrono::duration<double>(now - c.t0).count();
-            GGML_LOG("da_sparse[%s]: window %.1fs - SPARSE %llu, DENSE %llu (bound %d, KV %lld%s%s)\n",
+            GGML_LOG("da_sparse[%s]: window %.1fs - SPARSE %llu, DENSE %llu (bound %d, KV %lld, LIST %lld%s%s)\n",
                      path, secs,
                      (unsigned long long) c.n_sparse,
                      (unsigned long long) c.n_dense,
-                     c.last_bound, (long long) c.last_kv,
+                     c.last_bound, (long long) c.last_kv, (long long) c.last_list,
                      c.n_dense > 0 ? " - " : "",
                      c.n_dense > 0 ? c.dense_fail : "");
             c.n_sparse  = 0;
@@ -289,6 +293,7 @@ void ggml_cuda_fattn_sparse_gate_log(const char * path, bool use_sparse, ggml_te
         }
         c.last_bound = n_kv_max;
         c.last_kv    = kv_rows;
+        c.last_list  = kv_list;
         if (use_sparse) {
             c.n_sparse++;
         } else {
@@ -328,8 +333,8 @@ void ggml_cuda_fattn_sparse_gate_log(const char * path, bool use_sparse, ggml_te
         // The 5s window summary above already counts DENSE decisions (n_dense +
         // last reason); this per-evaluation line runs in debug mode only
         // (FOCUS_SPARSE_DEBUG=1 gates the whole journal above).
-        GGML_LOG("da_sparse[%s]: DENSE - bound %d, KV %lld - %s\n",
-                 path, n_kv_max, (long long) kv_rows, fail ? fail : "gate");
+        GGML_LOG("da_sparse[%s]: DENSE - bound %d, KV %lld, LIST %lld - %s\n",
+                 path, n_kv_max, (long long) kv_rows, (long long) kv_list, fail ? fail : "gate");
     }
 }
 
