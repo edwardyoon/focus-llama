@@ -64,6 +64,14 @@ shutdown_server() {
     wait "$SERVER_PID" 2>/dev/null
   fi
   SERVER_PID=""
+  # wait for the port to be released before the next arm launches - llama-server
+  # holds :8080 until the socket fully closes, and a rapid relaunch hits
+  # "couldn't bind HTTP server socket". Up to 10s, then give up (the preflight
+  # check at the top already caught a stuck port).
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    ss -ltn 2>/dev/null | grep -q ":$PORT " || break
+    sleep 1
+  done
 }
 trap shutdown_server EXIT INT TERM
 
@@ -116,6 +124,9 @@ launch_arm() {
   if ! wait_ready "$OUT/${arm}_server.log"; then
     log "!! server did not become ready - check $OUT/${arm}_server.log"
     tail -20 "$OUT/${arm}_server.log" | tee -a "$SUMMARY"
+    # even on failure, capture whatever the server logged into the journal so the
+    # run is diagnosable (model-load errors, port-bind failures, etc.)
+    grep_arm "$arm"
     shutdown_server
     return 1
   fi
@@ -171,9 +182,18 @@ if launch_arm off "$KV_HOLE_EVICT_OFF"; then
 fi
 
 # ---- comparison ----
+# only compare if BOTH arms actually produced probe output this run; a stale
+# /tmp/kv_offload_hole_probe_*.json from a previous run would otherwise be
+# reported as if it were this run's result.
 log ""
 log "=== comparison (on vs off) ==="
-python3 "$COMPARE" on off 2>&1 | tee -a "$SUMMARY" | tee "$OUT/compare.txt"
+if [ -f "$OUT/on.json" ] && [ -f "$OUT/off.json" ]; then
+  python3 "$COMPARE" on off 2>&1 | tee -a "$SUMMARY" | tee "$OUT/compare.txt"
+else
+  log "!! skipping comparison - on.json/off.json missing (one or both arms failed)"
+  log "   on.json : $([ -f "$OUT/on.json" ] && echo present || echo MISSING)"
+  log "   off.json: $([ -f "$OUT/off.json" ] && echo present || echo MISSING)"
+fi
 
 log ""
 log "=== done. server stopped. outputs in $OUT ==="

@@ -18,7 +18,7 @@
 
 set -u
 
-MODEL=/home/edwardyoon/my_model/qwen4/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+MODEL=/home/edwardyoon/my_model/qwen4/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf
 MMPROJ=/home/edwardyoon/my_model/qwen4/mmproj-BF16.gguf
 SCAFFOLD=/home/edwardyoon/da-scaffold.txt
 
