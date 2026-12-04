@@ -2597,6 +2597,20 @@ extern "C" {
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
 
+    // ggml_top_k_mask with an explicit result shape and type, for a mask == NULL that keeps a constant 0.
+    // Only the backends that handle a NULL mask can run it; the others need a real mask tensor.
+    //
+    // res[c, i] = 0 when c is a cell of a live pick of row i or an extra cell of row i, else -inf
+    //
+    GGML_API struct ggml_tensor * ggml_top_k_mask_zero(
+            struct ggml_context * ctx,
+            enum   ggml_type      type,
+            int64_t               n_kv,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra);
+
     // custom operators
 
     typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);

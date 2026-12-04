@@ -4,6 +4,8 @@
 #define CUDA_TOP_K_MASK_BLOCK_SIZE 512
 
 // one block per row: fill the row with -inf, then copy the mask cells of the live picks and the extra cells
+// mask == nullptr means the kept cells are a constant 0, which is what a QSA selection passes: it has no
+// mask of its own, so materialising one would cost an n_kv fill per layer per step
 template <typename T>
 static __global__ void top_k_mask_kernel(
         const T * mask, const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra, T * dst,
@@ -24,13 +26,14 @@ static __global__ void top_k_mask_kernel(
     const int64_t i2 = (ir / ne1) % ne2;
     const int64_t i3 = ir / (ne1*ne2);
 
-    const T       * mask_row  = mask  + (i1 % m1)*sm1 + (i2 % m2)*sm2 + (i3 % m3)*sm3;
+    const T       * mask_row  = mask ? mask + (i1 % m1)*sm1 + (i2 % m2)*sm2 + (i3 % m3)*sm3 : nullptr;
     T             * dst_row   = dst   + i1*sd1 + i2*sd2 + i3*sd3;
     const int32_t * top_k_row = top_k + i1*sk1 + i2*sk2 + i3*sk3;
 
     ggml_cuda_pdl_sync();
 
     const T ninf = ggml_cuda_cast<T>(-INFINITY);
+    const T zero = ggml_cuda_cast<T>(0.0f);
     if (vec) {
         constexpr int nv = sizeof(int4)/sizeof(T);
         T fill[nv];
@@ -55,7 +58,7 @@ static __global__ void top_k_mask_kernel(
         if (i >= n_top) {
             const int32_t c = extra[(i - n_top)*se0 + i1*se1 + i2*se2 + i3*se3];
             if (c >= 0 && c < n_kv) {
-                dst_row[c] = mask_row[c];
+                dst_row[c] = mask_row ? mask_row[c] : zero;
             }
             continue;
         }
@@ -69,14 +72,14 @@ static __global__ void top_k_mask_kernel(
         }
         if (!blocks) {
             if (p < n_kv) {
-                dst_row[p] = mask_row[p];
+                dst_row[p] = mask_row ? mask_row[p] : zero;
             }
             continue;
         }
         for (int64_t k = 0; k < n_blk; ++k) {
             const int32_t c = blocks[k*sb0 + p*sb1];
             if (c >= 0 && c < n_kv) {
-                dst_row[c] = mask_row[c];
+                dst_row[c] = mask_row ? mask_row[c] : zero;
             }
         }
     }
@@ -90,10 +93,11 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const ggml_tensor * blocks = dst->src[3];
     const ggml_tensor * extra  = dst->src[4];
 
-    const int64_t n_kv = mask->ne[0];
+    // without a mask the row width comes from dst, which is the same n_kv
+    const int64_t n_kv = mask ? mask->ne[0] : dst->ne[0];
 
-    GGML_ASSERT(dst->nb[0] == sizeof(T) && mask->nb[0] == sizeof(T));
-    GGML_ASSERT(dst->nb[1] % sizeof(T) == 0 && mask->nb[1] % sizeof(T) == 0);
+    GGML_ASSERT(dst->nb[0] == sizeof(T));
+    GGML_ASSERT(!mask || (mask->nb[0] == sizeof(T) && dst->nb[1] % sizeof(T) == 0 && mask->nb[1] % sizeof(T) == 0));
 
     // 16-byte stores need every dst row aligned
     const bool vec = (n_kv*sizeof(T)) % sizeof(int4) == 0 &&
@@ -116,9 +120,9 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             extra  ? (const int32_t *) extra->data  : nullptr,
             (T *) dst->data,
             n_kv, dst->ne[1], dst->ne[2],
-            mask->ne[1], mask->ne[2], mask->ne[3],
+            mask ? mask->ne[1] : 1, mask ? mask->ne[2] : 1, mask ? mask->ne[3] : 1,
             top_k->ne[0], n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
-            mask->nb[1]/sizeof(T), mask->nb[2]/sizeof(T), mask->nb[3]/sizeof(T),
+            mask ? mask->nb[1]/sizeof(T) : 0, mask ? mask->nb[2]/sizeof(T) : 0, mask ? mask->nb[3]/sizeof(T) : 0,
             dst->nb[1]/sizeof(T),  dst->nb[2]/sizeof(T),  dst->nb[3]/sizeof(T),
             top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
             score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,

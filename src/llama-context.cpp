@@ -316,6 +316,13 @@ llama_context::llama_context(
     cparams.fused_top_k_mask = true;
     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
 
+    // a selection has no mask of its own, so it can ask for the constant 0 instead of filling an
+    // n_kv tensor first. Only the CUDA family reads a NULL mask; the other backends dereference it.
+    // FOCUS_FTKMZ=0 forces the filled-mask path for A/B comparison within the same build
+    const char * FOCUS_FTKMZ = getenv("FOCUS_FTKMZ");
+    cparams.fused_top_k_mask_zero = FOCUS_FTKMZ ? (atoi(FOCUS_FTKMZ) != 0) : true;
+    cparams.auto_ftkmz            = cparams.fused_top_k_mask_zero && hparams.indexer_top_k > 0;
+
     // the (start, count) range mask of the lightning indexer is implemented only on the
     // CUDA and CPU backends; resolved like fused_top_k_mask but additionally requires the
     // backend that runs the indexer to be one of those (Metal/Vulkan/SYCL keep the F16 mask).
@@ -782,6 +789,47 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         LLAMA_LOG_INFO("%s: resolving fused top-k mask support:\n", func);
         resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
         cparams.auto_ftkm = false;
+    }
+
+    if (cparams.auto_ftkmz) {
+        // the NULL mask is read only by the CUDA family, so the resolved top-k mask backend decides
+        if (!cparams.fused_top_k_mask) {
+            cparams.fused_top_k_mask_zero = false;
+        } else {
+            auto * gf = graph_reserve(1, n_seqs, 1, mctx, true);
+            if (!gf) {
+                throw std::runtime_error("failed to reserve graph for top-k mask zero check");
+            }
+
+            bool found = false;
+            bool zero_ok = true;
+            for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
+                if (node.op != LLM_FUSED_OP_TOP_K_MASK) {
+                    continue;
+                }
+                found = true;
+
+                ggml_backend_t backend_fused = ggml_backend_sched_get_tensor_backend(sched.get(), node.tensor);
+                const char * name = backend_fused ? ggml_backend_name(backend_fused) : "none";
+
+                // the CUDA family names carry the device index (CUDA0, ROCm1, MUSA0)
+                const bool backend_zero = strncmp(name, "CUDA", 4) == 0 ||
+                                          strncmp(name, "ROCm", 4) == 0 ||
+                                          strncmp(name, "MUSA", 4) == 0;
+                if (!backend_zero) {
+                    zero_ok = false;
+                    LLAMA_LOG_INFO("%s: top-k mask layer %d runs on %s, which needs a mask tensor\n", func, node.il, name);
+                }
+            }
+
+            if (!found || !zero_ok) {
+                cparams.fused_top_k_mask_zero = false;
+                LLAMA_LOG_WARN("%s: top-k mask without a mask tensor not supported, set to disabled\n", func);
+            } else {
+                LLAMA_LOG_INFO("%s: top-k mask without a mask tensor enabled\n", func);
+            }
+        }
+        cparams.auto_ftkmz = false;
     }
 
     if (cparams.auto_fli) {
