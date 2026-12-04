@@ -785,7 +785,15 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    // the pool mask is consumed only inside the lightning-indexer op; when the fused top-k path
+    // is confirmed for a backend that implements the range representation (CUDA/CPU), the
+    // contiguous visible run is passed as a per-token (start, count) instead of the [n_pool,
+    // n_tokens] fill, which drops the large mask upload and compute-buffer allocation
+    if (cparams.fused_top_k_mask && cparams.fused_lightning_indexer_range) {
+        inp->pool_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens);
+    } else {
+        inp->pool_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    }
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
     ggml_set_input(inp->pool_cells);
     ggml_set_input(inp->pool_idxs);
@@ -881,6 +889,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
     ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
     cb(score, "indexer_score", il);
+    // registered so the context-init probe can check which backend runs the indexer and
+    // gate the (start, count) range mask on it being one that implements that representation
+    res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score, il});
 
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered

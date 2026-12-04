@@ -316,6 +316,14 @@ llama_context::llama_context(
     cparams.fused_top_k_mask = true;
     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
 
+    // the (start, count) range mask of the lightning indexer is implemented only on the
+    // CUDA and CPU backends; resolved like fused_top_k_mask but additionally requires the
+    // backend that runs the indexer to be one of those (Metal/Vulkan/SYCL keep the F16 mask).
+    // FOCUS_FLI=0 forces the F16 mask path for A/B comparison within the same build
+    const char * FOCUS_FLI = getenv("FOCUS_FLI");
+    cparams.fused_lightning_indexer_range = FOCUS_FLI ? (atoi(FOCUS_FLI) != 0) : true;
+    cparams.auto_fli                      = cparams.fused_lightning_indexer_range && hparams.indexer_top_k > 0;
+
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
@@ -692,6 +700,64 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         }
     };
 
+    // the (start, count) range mask of the lightning indexer is implemented only on the CUDA
+    // family and CPU backends; unlike resolve(), the device-mismatch check is not enough (the
+    // op is also supported on Metal/Vulkan/SYCL, where the F16 mask is the only representation),
+    // so every indexer node must run on a backend that implements the range layout
+    auto resolve_range = [&](bool & enabled) {
+        if (!enabled) {
+            return;
+        }
+
+        auto * gf = graph_reserve(1, n_seqs, 1, mctx, true);
+        if (!gf) {
+            throw std::runtime_error("failed to reserve graph for lightning-indexer range mask check");
+        }
+
+        // the mask tensor is shared by every indexer layer, so one node running on a backend
+        // without the range layout would read the wrong data: check them all
+        bool found = false;
+        bool range_ok = true;
+        for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
+            if (node.op != LLM_FUSED_OP_LIGHTNING_INDEXER) {
+                continue;
+            }
+            found = true;
+
+            ggml_backend_t backend_fused = ggml_backend_sched_get_tensor_backend(sched.get(), node.tensor);
+            ggml_backend_dev_t device_fused = backend_fused ? ggml_backend_get_device(backend_fused) : nullptr;
+            ggml_backend_dev_t device_layer = model.dev_layer(node.il);
+            const char * name = backend_fused ? ggml_backend_name(backend_fused) : "none";
+            LLAMA_LOG_INFO("%s: indexer layer %d runs on %s (layer device %s)\n", func, node.il, name,
+                           device_layer ? ggml_backend_dev_name(device_layer) : "none");
+
+            // the CUDA family names carry the device index (CUDA0, ROCm1, MUSA0)
+            const bool backend_range = strncmp(name, "CUDA", 4) == 0 ||
+                                       strncmp(name, "ROCm", 4) == 0 ||
+                                       strncmp(name, "MUSA", 4) == 0 ||
+                                       strcmp(name, "CPU") == 0;
+            // the CPU backend is fine only when the layer itself runs on the CPU; an indexer
+            // offloaded to the CPU while its layer runs on a GPU means the op was rejected, and
+            // the F16 path is what runs there anyway
+            if (!backend_range || device_fused != device_layer) {
+                range_ok = false;
+            }
+        }
+
+        if (!found) {
+            // no range probe registered (indexer model that does not use it, or no indexer)
+            enabled = false;
+            return;
+        }
+        if (!range_ok) {
+            enabled = false;
+            LLAMA_LOG_WARN("%s: lightning-indexer range mask not supported, set to disabled\n", func);
+        } else {
+            enabled = true;
+            LLAMA_LOG_INFO("%s: lightning-indexer range mask enabled\n", func);
+        }
+    };
+
     if (cparams.auto_fa) {
         resolve(llm_fused_op_flash_attn_probe, cparams.flash_attn);
         cparams.auto_fa = false;
@@ -716,6 +782,15 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         LLAMA_LOG_INFO("%s: resolving fused top-k mask support:\n", func);
         resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
         cparams.auto_ftkm = false;
+    }
+
+    if (cparams.auto_fli) {
+        if (cparams.fused_top_k_mask) {
+            resolve_range(cparams.fused_lightning_indexer_range);
+        } else {
+            cparams.fused_lightning_indexer_range = false;
+        }
+        cparams.auto_fli = false;
     }
 }
 

@@ -854,7 +854,13 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
-    GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+    // the range mask is a per-token (start, count) pair instead of the [n_pool, n_tokens] fill
+    GGML_ASSERT(pool_mask->ne[1] == (int64_t) n_tokens);
+    if (pool_mask->type == GGML_TYPE_I32) {
+        GGML_ASSERT(pool_mask->ne[0] == 2);
+    } else {
+        GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool);
+    }
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
     GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));
@@ -1016,52 +1022,69 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         }
     }
 
-    // a pool is visible when it belongs to the token's sequence and ends at or before it
-    auto fill_mask = [&](auto * data) {
-        using T = std::remove_pointer_t<decltype(data)>;
-        const T keep = llama_cast<T>(0.0f);
-        const T drop = llama_cast<T>(-INFINITY);
+    // a pool is visible when it belongs to the token's sequence and ends at or before it; the
+    // visible pools of a token form the contiguous run [p0, p0+nv) of the token's sequence
+    std::vector<std::pair<uint32_t, uint32_t>> vis(n_tokens);
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        const llama_seq_id s = ubatch->seq_id[i][0];
+        const llama_pos    p = ubatch->pos[i];
 
-        for (uint32_t i = 0; i < n_tokens; ++i) {
-            const llama_seq_id s = ubatch->seq_id[i][0];
-            const llama_pos    p = ubatch->pos[i];
-
-            T * row = data + (size_t) i*n_pool;
-            std::fill(row, row + n_pool, drop);
-
-            const uint32_t p0 = seq_pool_start[s];
-            const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
-            uint32_t nv;
-            if (by_order) {
-                // visible pools: the pools of the runs before the token's own run plus the
-                // complete chunks of that run at or before the token (a run regroups from its
-                // own start, not from the sequence start)
-                const auto & sqm = lay.seqs[s];
-                const auto & rs  = sqm.run_starts;
-                const size_t rk  = std::upper_bound(rs.begin(), rs.end(), (uint32_t) rank[i]) - rs.begin();
-                uint32_t before  = 0;
-                for (size_t i2 = 1; i2 < rk; ++i2) {
-                    before += (uint32_t) ((rs[i2] - rs[i2 - 1]) / kpool);
-                }
-                nv = std::min<uint32_t>(p1 - p0, before + (uint32_t) ((rank[i] - (int64_t) rs[rk - 1] + 1) / kpool));
-            } else {
-                nv = (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
+        const uint32_t p0 = seq_pool_start[s];
+        const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
+        uint32_t nv;
+        if (by_order) {
+            // visible pools: the pools of the runs before the token's own run plus the
+            // complete chunks of that run at or before the token (a run regroups from its
+            // own start, not from the sequence start)
+            const auto & sqm = lay.seqs[s];
+            const auto & rs  = sqm.run_starts;
+            const size_t rk  = std::upper_bound(rs.begin(), rs.end(), (uint32_t) rank[i]) - rs.begin();
+            uint32_t before  = 0;
+            for (size_t i2 = 1; i2 < rk; ++i2) {
+                before += (uint32_t) ((rs[i2] - rs[i2 - 1]) / kpool);
             }
-            std::fill(row + p0, row + p0 + nv, keep);
-
-            // Finite visible pools occupy the first min(nv, n_top) ranked slots.
-            if (gm != nullptr) {
-                const uint32_t nvc = std::min(nv, n_top);
-                float * grow = gm + (size_t) i*n_sel;
-                std::fill(grow,                        grow + (size_t) nvc*kpool,  0.0f);
-                std::fill(grow + (size_t) nvc*kpool,   grow + (size_t) n_top*kpool, -INFINITY);
-            }
+            nv = std::min<uint32_t>(p1 - p0, before + (uint32_t) ((rank[i] - (int64_t) rs[rk - 1] + 1) / kpool));
+        } else {
+            nv = (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
         }
-    };
-    if (pool_mask->type == GGML_TYPE_F16) {
-        fill_mask((ggml_fp16_t *) pool_mask->data);
+        vis[i] = {p0, nv};
+    }
+
+    if (pool_mask->type == GGML_TYPE_I32) {
+        // the (start, count) of the contiguous visible run, consumed by the lightning-indexer
+        // range kernel; no per-pool fill
+        int32_t * m = (int32_t *) pool_mask->data;
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            m[i*2 + 0] = (int32_t) vis[i].first;
+            m[i*2 + 1] = (int32_t) vis[i].second;
+        }
     } else {
-        fill_mask((float *) pool_mask->data);
+        auto fill_mask = [&](auto * data) {
+            using T = std::remove_pointer_t<decltype(data)>;
+            const T keep = llama_cast<T>(0.0f);
+            const T drop = llama_cast<T>(-INFINITY);
+
+            for (uint32_t i = 0; i < n_tokens; ++i) {
+                T * row = data + (size_t) i*n_pool;
+                std::fill(row, row + n_pool, drop);
+                std::fill(row + vis[i].first, row + vis[i].first + vis[i].second, keep);
+            }
+        };
+        if (pool_mask->type == GGML_TYPE_F16) {
+            fill_mask((ggml_fp16_t *) pool_mask->data);
+        } else {
+            fill_mask((float *) pool_mask->data);
+        }
+    }
+
+    // finite visible pools occupy the first min(nv, n_top) ranked slots
+    if (gm != nullptr) {
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            const uint32_t nvc = std::min(vis[i].second, n_top);
+            float * grow = gm + (size_t) i*n_sel;
+            std::fill(grow,                        grow + (size_t) nvc*kpool,  0.0f);
+            std::fill(grow + (size_t) nvc*kpool,   grow + (size_t) n_top*kpool, -INFINITY);
+        }
     }
 
     int32_t * tidx = (int32_t *) tail_idxs->data;
