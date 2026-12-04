@@ -9,6 +9,11 @@
 # the probe against each, captures the server log, then shuts the server down.
 # Nothing is left running. The production unit stays stopped (you restart it).
 #
+# FOCUS_SPARSE_DEBUG=1 is set inline on the server launch (launch_arm) so the
+# holes-mode journal prints - without it "progressive cut completed" / "kv-recut"
+# / "seq_rm no-op" / "kv-offload-holes: applied" never appear and the run looks
+# like the cut never fired (it may have; the log is just gated off).
+#
 # Usage:
 #   ./kv_hole_run.sh [FILLER_K]
 #   FILLER_K default 350 (~21K tokens, crosses --kv-offload-high 20000).
@@ -98,9 +103,14 @@ launch_arm() {
   # print the full launch line so the options are visible in the report
   log "   launch line:"
   # shellcheck disable=SC2086
-  log "     $BIN $COMMON $evict"
+  log "     FOCUS_SPARSE_DEBUG=1 $BIN $COMMON $evict"
+  # FOCUS_SPARSE_DEBUG=1 gates the holes-mode journal (SLT_INF_DBG/SLT_WRN_DBG):
+  # "progressive cut completed", "kv-recut", "seq_rm no-op", "kv-offload-holes:
+  # applied" only print when this is set. Without it the cut may still fire but
+  # leaves NO trace in the log, so the run looks like "holes never applied".
+  # Set inline (not via inherited env) so the arm always logs holes events.
   # shellcheck disable=SC2086
-  "$BIN" $COMMON $evict >"$OUT/${arm}_server.log" 2>&1 &
+  FOCUS_SPARSE_DEBUG=1 "$BIN" $COMMON $evict >"$OUT/${arm}_server.log" 2>&1 &
   SERVER_PID=$!
   log "   pid=$SERVER_PID  log=$OUT/${arm}_server.log"
   if ! wait_ready "$OUT/${arm}_server.log"; then
@@ -113,11 +123,14 @@ launch_arm() {
   return 0
 }
 
-# grep the arm's server log for evict/hole events
+# grep the arm's server log for evict/hole events.
+# Requires FOCUS_SPARSE_DEBUG=1 (set inline in launch_arm) or the holes-mode
+# journal (progressive cut / kv-recut / seq_rm no-op / kv-offload-holes: applied)
+# never prints and this grep finds nothing.
 grep_arm() {
   local arm="$1"
-  grep -aiE 'progressive cut|kpool gap|holes_applied|evict plan|evict boundary|GGML_ABORT|kv_offload: (gate|watermark|evict)|SRV_ERR|SRV_WRN' \
-    "$OUT/${arm}_server.log" 2>/dev/null | grep -avE 'da_wire|tail=' | tail -40 \
+  grep -aiE 'progressive cut|kpool gap|holes_applied|evict plan|evict boundary|GGML_ABORT|kv_offload: (gate|watermark|evict)|kv-recut|seq_rm no-op|kv-offload-holes|PUT failed|PUT exception|no eviction planned|wiping sequence|truncate seq_rm failed|SRV_ERR|SRV_WRN' \
+    "$OUT/${arm}_server.log" 2>/dev/null | grep -avE 'da_wire|tail=' | tail -60 \
     >"$OUT/${arm}_journal.log"
   log "   evict/hole events ($arm): $(wc -l <"$OUT/${arm}_journal.log") line(s)"
 }
