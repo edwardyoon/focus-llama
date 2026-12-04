@@ -314,6 +314,11 @@ def main():
     if "--layout" in args:
         args.remove("--layout")
         layout = True
+    run = 0
+    if "--run" in args:
+        i = args.index("--run")
+        run = int(args[i + 1])
+        del args[i:i + 2]
     if args:
         BASE = args[0]
 
@@ -347,20 +352,23 @@ def main():
         t0 = time.monotonic()
         text, key_lp, first_lp, mean_lp = answer_lp(messages, qinfo["answer"], {})
         wall = (time.monotonic() - t0) * 1000.0
-        ok = qinfo["answer"] in text
+        ok = qinfo["answer"] in text and text.count(qinfo["answer"]) == 1
+        other = [v["answer"] for k, v in QUESTIONS.items() if v["answer"] != qinfo["answer"] and v["answer"] in text]
+        kind = "ok" if ok else ("other_codeword:" + ",".join(other) if other else "refuse_or_garbage")
         results[qname] = {
             "question": qinfo["question"],
             "answer": qinfo["answer"],
             "chunk": qinfo["chunk"],
             "text": text,
             "ok": ok,
+            "kind": kind,
             "logprob": key_lp,
             "first_tok_logprob": first_lp,
             "mean_logprob": mean_lp,
             "wall_ms": wall,
         }
-        print("%-5s: %s  answer=%r  key_lp=%s  first_lp=%s  mean_lp=%s  wall=%.0fms  %r"
-              % (qname, "OK " if ok else "BAD", qinfo["answer"],
+        print("%-5s: %-22s answer=%r  key_lp=%s  first_lp=%s  mean_lp=%s  wall=%.0fms  %r"
+              % (qname, kind, qinfo["answer"],
                  fmt_lp(key_lp), fmt_lp(first_lp), fmt_lp(mean_lp), wall, text[:60]))
 
     # save JSON
@@ -372,7 +380,7 @@ def main():
         "layout": layout_map,
         "results": results,
     }
-    fname = "/tmp/kv_offload_hole_probe_%s.json" % tag
+    fname = "/tmp/kv_offload_hole_probe_%s_r%d.json" % (tag, run)
     with open(fname, "w") as f:
         json.dump(out, f, indent=2)
     print("-" * 78)
@@ -382,7 +390,7 @@ def main():
     for qname in QUESTIONS:
         r = results[qname]
         print("%-5s: answer=%s  lp=%s  %r"
-              % (qname, "OK" if r["ok"] else "BAD",
+              % (qname, r.get("kind", "ok" if r["ok"] else "BAD"),
                  ("%.3f" % r["logprob"]) if r["logprob"] is not None else "?",
                  r["text"][:50]))
 

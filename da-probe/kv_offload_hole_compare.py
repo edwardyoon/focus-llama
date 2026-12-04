@@ -16,8 +16,8 @@ import sys
 TOL = 0.5  # nats, |lp_on - lp_off| tolerance for `late`
 
 
-def load(tag, d):
-    path = os.path.join(d, "kv_offload_hole_probe_%s.json" % tag)
+def load(tag, d, run=0):
+    path = os.path.join(d, "kv_offload_hole_probe_%s_r%d.json" % (tag, run))
     with open(path) as f:
         return json.load(f)
 
@@ -50,11 +50,16 @@ def main():
     if "--dir" in sys.argv:
         d = sys.argv[sys.argv.index("--dir") + 1]
         args = [a for a in args if a != d]
+    run = 0
+    if "--run" in sys.argv:
+        i = sys.argv.index("--run")
+        run = int(sys.argv[i + 1])
+        args = [a for a in args if a != sys.argv[i + 1]]
     if len(args) < 2:
         raise SystemExit(__doc__)
 
     tags = args
-    data = {t: load(t, d) for t in tags}
+    data = {t: load(t, d, run) for t in tags}
     noise_tag, on_tag = tags[0], tags[-1]
 
     print("dir         : %s" % d)
@@ -81,9 +86,10 @@ def main():
         ra, rb = data[noise_tag]["results"][q], data[on_tag]["results"][q]
         dlp = delta(ra, rb)
         same = ra["text"] == rb["text"]
-        ok_on = rb["ok"]
+        kind_off = ra.get("kind", "ok" if ra["ok"] else "BAD")
+        kind_on = rb.get("kind", "ok" if rb["ok"] else "BAD")
         print("%-5s  %s -> %s  lp %s -> %s  dlp=%s  same_text=%-5s"
-              % (q, "OK " if ra["ok"] else "BAD", "OK " if ok_on else "BAD",
+              % (q, kind_off, kind_on,
                  fmt(ra.get("logprob")), fmt(rb.get("logprob")),
                  ("%+.3f" % dlp) if dlp is not None else "?", same))
         print("      off: %r" % ra["text"][:70].replace("\n", " "))
@@ -94,13 +100,13 @@ def main():
             verdicts[q] = ("PASS" if (same and dlp is not None and abs(dlp) <= TOL)
                            else "FAIL - holes reached the recent region")
         elif q == "early":
-            verdicts[q] = ("expected degradation - inspect wording above"
-                           if not ok_on else "still correct (eviction did not fire?)")
+            verdicts[q] = ("expected degradation (%s) - inspect wording above"
+                           % kind_on if kind_on != "ok" else "still correct (eviction did not fire?)")
         else:
             verdicts[q] = ("unchanged (dlp %s within the %.3f noise floor)"
                            % (fmt(dlp), floor)
                            if (same and dlp is not None and abs(dlp) <= floor)
-                           else "watch - degradation past the noise floor")
+                           else "watch - degradation past the noise floor (%s)" % kind_on)
     print("-" * 78)
     for q, v in verdicts.items():
         print("%-5s: %s" % (q, v))

@@ -162,11 +162,20 @@ if ss -ltnp 2>/dev/null | grep -q ":$PORT "; then
 fi
 
 # ---- ON arm: evict + holes ----
+# Repeat the probe N times to catch退化 (ECHO-9. 9. ECHO-9.) and other_codeword
+# leakage. Each run gets --run $i so the JSON files do not overwrite each other.
+# NOTE: repeating on the SAME server means run 2+ sees the prefix cache and the
+# holes already applied from run 1 - the conditions differ from run 1. For
+# independent samples, restart the server between runs or erase the slot
+# (POST /slots/0?action=erase, requires --slot-save-path).
+ON_REPEAT="${KV_HOLE_ON_REPEAT:-1}"
 if launch_arm on "$KV_HOLE_EVICT_ON"; then
-  log ""
-  log ">>> probe --tag on --filler-k $FILLER_K"
-  python3 "$PROBE" "$BASE" --tag on --filler-k "$FILLER_K" 2>&1 | tee -a "$SUMMARY"
-  cp /tmp/kv_offload_hole_probe_on.json "$OUT/on.json" 2>/dev/null
+  for i in $(seq 1 "$ON_REPEAT"); do
+    log ""
+    log ">>> probe --tag on --filler-k $FILLER_K --run $i"
+    python3 "$PROBE" "$BASE" --tag on --filler-k "$FILLER_K" --run "$i" 2>&1 | tee -a "$SUMMARY"
+    cp "/tmp/kv_offload_hole_probe_on_r${i}.json" "$OUT/on_r${i}.json" 2>/dev/null
+  done
   grep_arm on
   shutdown_server
 fi
@@ -174,27 +183,27 @@ fi
 # ---- OFF arm: baseline, eviction never fires ----
 if launch_arm off "$KV_HOLE_EVICT_OFF"; then
   log ""
-  log ">>> probe --tag off --filler-k $FILLER_K"
-  python3 "$PROBE" "$BASE" --tag off --filler-k "$FILLER_K" 2>&1 | tee -a "$SUMMARY"
-  cp /tmp/kv_offload_hole_probe_off.json "$OUT/off.json" 2>/dev/null
+  log ">>> probe --tag off --filler-k $FILLER_K --run 1"
+  python3 "$PROBE" "$BASE" --tag off --filler-k "$FILLER_K" --run 1 2>&1 | tee -a "$SUMMARY"
+  cp /tmp/kv_offload_hole_probe_off_r1.json "$OUT/off_r1.json" 2>/dev/null
   grep_arm off
   shutdown_server
 fi
 
 # ---- comparison ----
 # only compare if BOTH arms actually produced probe output this run; a stale
-# /tmp/kv_offload_hole_probe_*.json from a previous run would otherwise be
+# /tmp/kv_offload_hole_probe_*_r*.json from a previous run would otherwise be
 # reported as if it were this run's result.
 log ""
 log "=== comparison (on vs off) ==="
-if [ -f "$OUT/on.json" ] && [ -f "$OUT/off.json" ]; then
-  python3 "$COMPARE" on off 2>&1 | tee -a "$SUMMARY" | tee "$OUT/compare.txt"
+if [ -f "$OUT/on_r1.json" ] && [ -f "$OUT/off_r1.json" ]; then
+  python3 "$COMPARE" on off --run 1 2>&1 | tee -a "$SUMMARY" | tee "$OUT/compare.txt"
 else
-  log "!! skipping comparison - on.json/off.json missing (one or both arms failed)"
-  log "   on.json : $([ -f "$OUT/on.json" ] && echo present || echo MISSING)"
-  log "   off.json: $([ -f "$OUT/off.json" ] && echo present || echo MISSING)"
+  log "!! skipping comparison - on_r1.json/off_r1.json missing (one or both arms failed)"
+  log "   on_r1.json : $([ -f "$OUT/on_r1.json" ] && echo present || echo MISSING)"
+  log "   off_r1.json: $([ -f "$OUT/off_r1.json" ] && echo present || echo MISSING)"
 fi
 
 log ""
 log "=== done. server stopped. outputs in $OUT ==="
-log "  on.json off.json on_server.log off_server.log on_journal.log off_journal.log compare.txt"
+log "  on_r1.json off_r1.json on_server.log off_server.log on_journal.log off_journal.log compare.txt"
