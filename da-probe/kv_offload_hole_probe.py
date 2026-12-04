@@ -141,26 +141,58 @@ INSTRUCTION_TEMPLATE = (
 THINK_PREFILL = "<think>\n</think>\n"
 
 
-def build_prompt(question, filler_k):
-    """Assemble the probe prompt with the chunks scattered across the document.
+def build_turn1(filler_k):
+    """The OLD-context turn (a middle message -> the evict/hole target).
 
-    Order: chunks 1/2/4 (early region) -> half the filler -> chunk 3 (mid, near
-    the gap boundary) -> the rest of the filler -> chunk 5 (late, immediately
-    before the question, so it stays inside --da-tail-keep).
-
-    The scatter is what makes the probe meaningful: with every chunk inside the
-    first ~400 tokens they all fall in one --da-chunk-tokens segment and get
-    evicted together, so "late survived" could never be observed.
+    Holds chunks 1/2/4 (early region) and chunk 3 (mid, near the gap boundary),
+    separated by filler. This whole turn is a middle message, so kv_offload
+    evicts it (PUTs it to the store and hole-punches its KV) once the prompt
+    crosses the watermark.
     """
     half = filler_k // 2
-    parts = [SYSTEM_TEXT + "\n\n", DOC_HEADER,
-             CHUNKS[1][0], CHUNKS[2][0], CHUNKS[4][0],
-             FILLER * half,
-             CHUNKS[3][0],
-             FILLER * (filler_k - half),
-             CHUNKS[5][0],
-             INSTRUCTION_TEMPLATE.format(question=question), THINK_PREFILL]
-    return "".join(parts)
+    return (DOC_HEADER + CHUNKS[1][0] + CHUNKS[2][0] + CHUNKS[4][0]
+            + FILLER * half + CHUNKS[3][0] + FILLER * (filler_k - half))
+
+
+def build_turn2(question):
+    """The CURRENT turn (the last user message -> protected, inside tail-keep).
+
+    Holds chunk 5 (late) immediately before the question, so chunk 5 sits in
+    the kept tail and must survive eviction untouched.
+    """
+    return CHUNKS[5][0] + INSTRUCTION_TEMPLATE.format(question=question) + THINK_PREFILL
+
+
+def build_messages(question, filler_k):
+    """Multi-turn message list the server's chat template renders into
+    <|im_start|>system/user/assistant blocks.
+
+    kv_offload evicts MIDDLE messages (see kv-offload.cpp: kv_offload_evict):
+    it needs >= 3 messages with a system at index 0 and at least one user
+    message between the first user (task anchor) and the last user (current
+    question). A single-user prompt has NO middle message, so eviction never
+    fires no matter how long the prompt is - that is why the single-shot probe
+    logged "no eviction planned". The turn-1 user message below is the middle
+    message that gets evicted; turn-2 (the question) is the protected last user.
+    """
+    return [
+        {"role": "system", "content": SYSTEM_TEXT},
+        {"role": "user", "content": build_turn1(filler_k)},
+        {"role": "assistant", "content": "Understood. I have read the document."},
+        {"role": "user", "content": build_turn2(question)},
+    ]
+
+
+def build_prompt(question, filler_k):
+    """Single-shot prompt (kept for /tokenize layout offsets only).
+
+    NOTE: this is NOT what is sent to the server anymore - the server gets the
+    multi-turn build_messages() list so kv_offload has a middle message to
+    evict. build_prompt just flattens the same content for token-offset
+    reporting (--layout).
+    """
+    return (SYSTEM_TEXT + "\n\n" + build_turn1(filler_k)
+            + "\n\n" + build_turn2(question))
 
 
 def post(path, body, timeout=600):
@@ -179,11 +211,25 @@ def detokenize(ids):
     return post("/detokenize", {"tokens": ids})["content"]
 
 
-def complete(prompt, extra):
-    body = {"prompt": prompt, "max_tokens": 48, "temperature": 0,
-            "cache_prompt": False, "stop": ["\n"], "n_probs": 5, "verbose": True}
+def complete(messages, extra):
+    """Send a multi-turn chat completion and return (text, logprob_list).
+
+    Uses /v1/chat/completions with the message list so the server's chat
+    template renders </think>system/user/assistant blocks - that is what gives kv_offload a middle
+    message to evict (a single "prompt" string has none). reasoning is disabled
+    via chat_template_kwargs so the answer lands in `content` (not
+    reasoning_content) and the logprobs attach to the answer tokens.
+    """
+    body = {"messages": messages, "max_tokens": 48, "temperature": 0,
+            "logprobs": 8, "chat_template_kwargs": {"enable_thinking": False}}
     body.update(extra)
-    return post("/v1/completions", body)
+    res = post("/v1/chat/completions", body)
+    choice = res["choices"][0]
+    text = choice["message"].get("content") or ""
+    content = (choice.get("logprobs") or {}).get("content") or []
+    tokens = [e["token"] for e in content]
+    lps = [e["logprob"] for e in content]
+    return text, tokens, lps
 
 
 def range_of(ids, start_marker, end_marker):
@@ -203,10 +249,10 @@ def range_of(ids, start_marker, end_marker):
     return lo, hi
 
 
-def answer_lp(prompt, answer, extra, mean_window=8):
+def answer_lp(messages, answer, extra, mean_window=8):
     """Generate the answer; return (text, key_lp, first_lp, mean_lp).
 
-    complete() requests n_probs, so the server returns logprobs.content[]. Three
+    complete() requests logprobs, so the server returns per-token logprobs. Three
     logprobs come back because one of them is not enough:
 
       key_lp   - lp at the token where the running detokenization first contains
@@ -223,17 +269,15 @@ def answer_lp(prompt, answer, extra, mean_window=8):
                  failure too, and is not length-biased the way a mean over the
                  whole completion would be.
 
-    A server without n_probs support returns no logprobs at all; the values stay
-    None rather than raising KeyError and killing the whole arm.
+    A server without logprobs support returns no tokens/lps at all; the values
+    stay None rather than raising KeyError and killing the whole arm.
     """
-    res = complete(prompt, extra)
-    choice = res["choices"][0]
-    text = choice["text"]
-    key, acc = answer.split("-")[0], ""
+    text, tokens, lps = complete(messages, extra)
+    key = answer.split("-")[0]
     key_lp, first_lp, span = None, None, []
-    for e in (choice.get("logprobs") or {}).get("content") or []:
-        acc += e["token"]
-        lp = e["logprob"]
+    acc = ""
+    for tok, lp in zip(tokens, lps):
+        acc += tok
         if first_lp is None:
             first_lp = lp
         if key_lp is None and key in acc:
@@ -298,10 +342,10 @@ def main():
 
     results = {}
     for qname, qinfo in QUESTIONS.items():
-        prompt = build_prompt(qinfo["question"], filler_k)
+        messages = build_messages(qinfo["question"], filler_k)
 
         t0 = time.monotonic()
-        text, key_lp, first_lp, mean_lp = answer_lp(prompt, qinfo["answer"], {})
+        text, key_lp, first_lp, mean_lp = answer_lp(messages, qinfo["answer"], {})
         wall = (time.monotonic() - t0) * 1000.0
         ok = qinfo["answer"] in text
         results[qname] = {

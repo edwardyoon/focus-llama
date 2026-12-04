@@ -44,8 +44,17 @@ COMMON="\
 
 # Evict flags per arm. Sourced by kv_hole_run.sh for the self-launch; also
 # usable standalone (execs the server in the foreground).
+#
+# ON : threshold 12000 / high 20000 - the probe (~21.7K tokens) crosses high,
+#      so the server evicts the middle turn and punches holes. tail-keep 8192
+#      keeps the late chunk (turn 2) resident.
+# OFF: high 30000 (> the ~21.7K probe, so resident stays below high = idle, no
+#      eviction) and threshold 25000 (so threshold + 16384 headroom = 41384
+#      stays under the 194960 cache buffer - 999999 made the server refuse to
+#      start: "buffer < threshold + headroom"). This is the true no-evict
+#      baseline; off vs off2 is the noise floor.
 KV_HOLE_EVICT_ON="--kv-offload-threshold 12000 --kv-offload-high 20000 --da-tail-keep 8192"
-KV_HOLE_EVICT_OFF="--kv-offload-threshold 999999 --kv-offload-high 999999 --da-tail-keep 40960"
+KV_HOLE_EVICT_OFF="--kv-offload-threshold 25000 --kv-offload-high 30000 --da-tail-keep 40960"
 
 # Standalone use: exec the server for the given arm. Sourced use: just sets the
 # COMMON / KV_HOLE_EVICT_* variables above and returns.
