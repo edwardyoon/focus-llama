@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# kv_offload_hole_probe - self-contained run: launch server, probe, tear down.
+#
+# Run this AFTER stopping the production unit:
+#   sudo systemctl stop qwen4-focus
+#   ./kv_hole_run.sh
+#
+# It launches its own throwaway qwen4 :8080 server (on arm, then off arm), runs
+# the probe against each, captures the server log, then shuts the server down.
+# Nothing is left running. The production unit stays stopped (you restart it).
+#
+# Usage:
+#   ./kv_hole_run.sh [FILLER_K]
+#   FILLER_K default 350 (~21K tokens, crosses --kv-offload-high 20000).
+#
+# Outputs (all under /tmp/kv_hole_YYYYmmdd_HHMMSS/):
+#   on.json / off.json          probe results
+#   on_server.log / off_server.log   full llama-server stderr
+#   on_journal.log / off_journal.log evict/hole grep of the server log
+#   compare.txt                 on-vs-off comparison
+#   summary.txt                 the printed report (also echoed to stdout)
+
+set -u
+
+FILLER_K="${1:-350}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROBE="$HERE/kv_offload_hole_probe.py"
+COMPARE="$HERE/kv_hole_compare.py"
+LAUNCH="$HERE/kv_hole_launch.sh"
+BIN=/home/edwardyoon/focus-llama/build/bin/llama-server
+PORT=8080
+BASE="http://127.0.0.1:$PORT"
+UNIT="${KV_HOLE_UNIT:-qwen4-focus.service}"
+
+STAMP="$(date '+%Y%m%d_%H%M%S')"
+OUT="/tmp/kv_hole_$STAMP"
+mkdir -p "$OUT"
+SUMMARY="$OUT/summary.txt"
+
+# source the launch line for COMMON + KV_HOLE_EVICT_ON/OFF (sets vars, no exec)
+# shellcheck disable=SC1090
+source "$LAUNCH"
+
+SERVER_PID=""
+
+log() { echo "$@" | tee -a "$SUMMARY"; }
+
+# tear down whatever server we launched; safe to call multiple times
+shutdown_server() {
+  if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+    log ">> shutting down server pid $SERVER_PID"
+    kill "$SERVER_PID" 2>/dev/null
+    # give it a moment, then force
+    for _ in 1 2 3 4 5; do
+      kill -0 "$SERVER_PID" 2>/dev/null || break
+      sleep 1
+    done
+    kill -9 "$SERVER_PID" 2>/dev/null
+    wait "$SERVER_PID" 2>/dev/null
+  fi
+  SERVER_PID=""
+}
+trap shutdown_server EXIT INT TERM
+
+# wait until the server answers /health (or gives up)
+wait_ready() {
+  local tries=90
+  while [ "$tries" -gt 0 ]; do
+    if curl -s -m 3 "$BASE/health" >/dev/null 2>&1; then
+      return 0
+    fi
+    # bail early if the server died
+    if [ -n "$SERVER_PID" ] && ! kill -0 "$SERVER_PID" 2>/dev/null; then
+      return 1
+    fi
+    sleep 2
+    tries=$((tries - 1))
+  done
+  return 1
+}
+
+# launch one arm in the background, logging stderr to $OUT/<arm>_server.log
+launch_arm() {
+  local arm="$1" evict="$2"
+  log ""
+  log "=== launching $arm arm ==="
+  log "   evict flags: $evict"
+  # print the full launch line so the options are visible in the report
+  log "   launch line:"
+  # shellcheck disable=SC2086
+  log "     $BIN $COMMON $evict"
+  # shellcheck disable=SC2086
+  "$BIN" $COMMON $evict >"$OUT/${arm}_server.log" 2>&1 &
+  SERVER_PID=$!
+  log "   pid=$SERVER_PID  log=$OUT/${arm}_server.log"
+  if ! wait_ready; then
+    log "!! server did not become ready - check $OUT/${arm}_server.log"
+    tail -20 "$OUT/${arm}_server.log" | tee -a "$SUMMARY"
+    shutdown_server
+    return 1
+  fi
+  log "   ready"
+  return 0
+}
+
+# grep the arm's server log for evict/hole events
+grep_arm() {
+  local arm="$1"
+  grep -aiE 'progressive cut|kpool gap|holes_applied|evict plan|evict boundary|GGML_ABORT|kv_offload: (gate|watermark|evict)|SRV_ERR|SRV_WRN' \
+    "$OUT/${arm}_server.log" 2>/dev/null | grep -avE 'da_wire|tail=' | tail -40 \
+    >"$OUT/${arm}_journal.log"
+  log "   evict/hole events ($arm): $(wc -l <"$OUT/${arm}_journal.log") line(s)"
+}
+
+log "=== kv_hole_run self-contained ==="
+log "filler_k : $FILLER_K"
+log "base     : $BASE"
+log "outdir   : $OUT"
+log "started  : $(date '+%Y-%m-%d %H:%M:%S')"
+log "NOTE: production unit ($UNIT) must be STOPPED before this (port $PORT free)."
+
+# preflight: port must be free
+if ss -ltn 2>/dev/null | grep -q ":$PORT "; then
+  log "!! port $PORT is still in use - stop the production unit first:"
+  log "   sudo systemctl stop $UNIT"
+  exit 1
+fi
+
+# ---- ON arm: evict + holes ----
+if launch_arm on "$KV_HOLE_EVICT_ON"; then
+  log ""
+  log ">>> probe --tag on --filler-k $FILLER_K"
+  python3 "$PROBE" "$BASE" --tag on --filler-k "$FILLER_K" 2>&1 | tee -a "$SUMMARY"
+  cp /tmp/kv_offload_hole_probe_on.json "$OUT/on.json" 2>/dev/null
+  grep_arm on
+  shutdown_server
+fi
+
+# ---- OFF arm: baseline, eviction never fires ----
+if launch_arm off "$KV_HOLE_EVICT_OFF"; then
+  log ""
+  log ">>> probe --tag off --filler-k $FILLER_K"
+  python3 "$PROBE" "$BASE" --tag off --filler-k "$FILLER_K" 2>&1 | tee -a "$SUMMARY"
+  cp /tmp/kv_offload_hole_probe_off.json "$OUT/off.json" 2>/dev/null
+  grep_arm off
+  shutdown_server
+fi
+
+# ---- comparison ----
+log ""
+log "=== comparison (on vs off) ==="
+python3 "$COMPARE" on off 2>&1 | tee -a "$SUMMARY" | tee "$OUT/compare.txt"
+
+log ""
+log "=== done. server stopped. outputs in $OUT ==="
+log "  on.json off.json on_server.log off_server.log on_journal.log off_journal.log compare.txt"
