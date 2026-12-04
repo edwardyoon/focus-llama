@@ -2233,10 +2233,12 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
             // failure reason if it failed, so the journal shows why sparse is off
             // (the old "no sparse kernel variant" hid the KV < min_kv cause).
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-            const char * variant_fail;
-            if (type_K != GGML_TYPE_F16) {
-                // A quant type outside the mma_q set (Q4_K, Q6_K, ...): no sparse variant is
-                // compiled for it, so it stays dense on the f16 cast path.
+            // The compile gate above only excludes a quant type that has no sparse variant at
+            // all (Q4_K, Q6_K, ...). Ask the runtime gate for the reason in every other case so
+            // the journal names the failing condition instead of a generic fallback.
+            const char * variant_fail = nullptr;
+            if (type_K != GGML_TYPE_F16 && type_K != GGML_TYPE_Q4_0 &&
+                type_K != GGML_TYPE_Q5_0 && type_K != GGML_TYPE_Q8_0) {
                 variant_fail = "quant KV without sparse variant - dense";
             } else {
                 const char * mma_fail = ggml_cuda_flash_attn_ext_mma_f16_sparse_fail(cc, dst, ncols1, ncols2);
