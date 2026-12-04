@@ -3341,11 +3341,14 @@ common_speculative_init_result::common_speculative_init_result(
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
-    // the KV buffer decoupling (--kv-cache-size) is a target-context feature:
-    // the hole cutting (progressive / n_past) runs only on the target context,
-    // while the draft context re-prefills the whole prompt densely - with the
-    // inherited buffer size a long prompt would overflow it, so the draft
-    // keeps the full n_ctx_seq
+    // The KV buffer decoupling (--kv-cache-size) is not applied to the draft context. What the
+    // draft has to hold is the same position range as the target - process() feeds it the target's
+    // batch at the target positions, so its nextn layers keep KV for the whole prefix and draft()
+    // samples from there. Hole cutting is the exception: the DA paths cut both contexts together
+    // (server-context.cpp apply_da_b -> llama_memory_seq_rm on ctx_tgt and ctx_dft), so a cap that
+    // followed the target's decoupled buffer would still fit whatever survives. Capping here by
+    // --kv-cache-size alone would instead fail init_batch (FAILED_PREPARE) once a prompt outgrows
+    // the draft buffer, turning a start-up OOM into a per-request one.
     cparams.kv_cache_size = 0;
 
     if (spec_mtp) {
@@ -3359,6 +3362,17 @@ common_speculative_init_result::common_speculative_init_result(
     //       the extra memory for small models is likely negligible?
     cparams.n_rs_seq  = 0;
     cparams.ctx_other = ctx_tgt;
+
+    // The draft KV buffer is not decoupled (see above), so its cell count follows the logical
+    // context while the target's stays at --kv-cache-size: raising -c grows this term alone. A
+    // cudaMalloc OOM inside llama_init_from_model names no culprit, so state it before allocating.
+    const auto pad256 = [](uint32_t v) { return ((v + 255u) / 256u) * 256u; };
+    const uint32_t n_kv_cells_dft = cparams.kv_unified
+            ? pad256(cparams.n_ctx)
+            : pad256(cparams.n_ctx / std::max(1u, cparams.n_seq_max));
+
+    LOG_INF("%s: draft KV = %u cells (logical n_ctx = %u, n_seq_max = %u) - not capped by --kv-cache-size\n",
+            __func__, n_kv_cells_dft, cparams.n_ctx, cparams.n_seq_max);
 
     std::string model_path;
     if (has_draft) {
@@ -3375,7 +3389,9 @@ common_speculative_init_result::common_speculative_init_result(
 
         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
         if (ctx_dft == nullptr) {
-            LOG_ERR("%s: failed to create MTP context\n", __func__);
+            LOG_ERR("%s: failed to create MTP context - the draft KV alone wants %u cells at n_ctx = %u; "
+                    "lower -c (the draft buffer ignores --kv-cache-size) or offload fewer layers\n",
+                    __func__, n_kv_cells_dft, cparams.n_ctx);
             return;
         }
 
@@ -3387,7 +3403,9 @@ common_speculative_init_result::common_speculative_init_result(
 
         llama_context * ctx_dft = llama_init_from_model(model_tgt, cparams);
         if (ctx_dft == nullptr) {
-            LOG_ERR("%s: failed to create MTP context\n", __func__);
+            LOG_ERR("%s: failed to create MTP context - the draft KV alone wants %u cells at n_ctx = %u; "
+                    "lower -c (the draft buffer ignores --kv-cache-size) or offload fewer layers\n",
+                    __func__, n_kv_cells_dft, cparams.n_ctx);
             return;
         }
 
