@@ -248,6 +248,11 @@ def mean(xs):
     return sum(xs) / len(xs) if xs else 0.0
 
 
+def fmt_lp(lp):
+    """Format a logprob for printing; a server without n_probs yields None."""
+    return ("%.3f" % lp) if lp is not None else "?"
+
+
 def main():
     global BASE
     args = sys.argv[1:]
