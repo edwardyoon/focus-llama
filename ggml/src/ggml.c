@@ -6908,10 +6908,15 @@ struct ggml_tensor * ggml_top_k_mask_zero(
         GGML_ASSERT(extra->ne[1] == top_k->ne[1] && extra->ne[2] == top_k->ne[2] && extra->ne[3] == top_k->ne[3]);
     }
 
+    // the kept cells are a constant 0, but src[0] must stay a real tensor: ggml walks a node's
+    // sources from index 0 and some visitors stop at the first NULL, so a NULL mask would make the
+    // node look sourceless. a 1-element mask is the "constant 0" sentinel the CUDA kernel checks;
+    // it is built like the real mask (a fill) so it is a computed tensor, not an un-fed leaf.
+    struct ggml_tensor * mask   = ggml_fill(ctx, ggml_new_tensor_1d(ctx, type, 1), 0.0f);
     struct ggml_tensor * result = ggml_new_tensor_4d(ctx, type, n_kv, top_k->ne[1], top_k->ne[2], top_k->ne[3]);
 
     result->op     = GGML_OP_TOP_K_MASK;
-    result->src[0] = NULL;
+    result->src[0] = mask;
     result->src[1] = top_k;
     result->src[2] = score;
     result->src[3] = blocks;

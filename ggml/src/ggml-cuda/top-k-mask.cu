@@ -18,7 +18,7 @@ static __global__ void top_k_mask_kernel(
         const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
         const int64_t sb0, const int64_t sb1,
         const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3,
-        const bool vec) {
+        const bool const_zero, const bool vec) {
     ggml_cuda_pdl_lc();
 
     const int64_t ir = blockIdx.x;
@@ -33,7 +33,7 @@ static __global__ void top_k_mask_kernel(
     ggml_cuda_pdl_sync();
 
     const T ninf = ggml_cuda_cast<T>(-INFINITY);
-    const T zero = ggml_cuda_cast<T>(0.0f);
+    const T zero_val = ggml_cuda_cast<T>(0.0f);
     if (vec) {
         constexpr int nv = sizeof(int4)/sizeof(T);
         T fill[nv];
@@ -58,7 +58,7 @@ static __global__ void top_k_mask_kernel(
         if (i >= n_top) {
             const int32_t c = extra[(i - n_top)*se0 + i1*se1 + i2*se2 + i3*se3];
             if (c >= 0 && c < n_kv) {
-                dst_row[c] = mask_row ? mask_row[c] : zero;
+                dst_row[c] = (const_zero || !mask_row) ? zero_val : mask_row[c];
             }
             continue;
         }
@@ -72,14 +72,14 @@ static __global__ void top_k_mask_kernel(
         }
         if (!blocks) {
             if (p < n_kv) {
-                dst_row[p] = mask_row ? mask_row[p] : zero;
+                dst_row[p] = (const_zero || !mask_row) ? zero_val : mask_row[p];
             }
             continue;
         }
         for (int64_t k = 0; k < n_blk; ++k) {
             const int32_t c = blocks[k*sb0 + p*sb1];
             if (c >= 0 && c < n_kv) {
-                dst_row[c] = mask_row ? mask_row[c] : zero;
+                dst_row[c] = (const_zero || !mask_row) ? zero_val : mask_row[c];
             }
         }
     }
@@ -93,8 +93,10 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const ggml_tensor * blocks = dst->src[3];
     const ggml_tensor * extra  = dst->src[4];
 
-    // without a mask the row width comes from dst, which is the same n_kv
-    const int64_t n_kv = mask ? mask->ne[0] : dst->ne[0];
+    // the row width is always dst->ne[0]; the mask only supplies the kept cells, and in the
+    // constant-0 case it is a 1-element sentinel that the kernel never reads
+    const int64_t n_kv = dst->ne[0];
+    const bool const_zero = (!mask || mask->ne[0] <= 1);
 
     GGML_ASSERT(dst->nb[0] == sizeof(T));
     GGML_ASSERT(!mask || (mask->nb[0] == sizeof(T) && dst->nb[1] % sizeof(T) == 0 && mask->nb[1] % sizeof(T) == 0));
@@ -114,7 +116,7 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
     ggml_cuda_kernel_launch(top_k_mask_kernel<T>, launch_params,
-            (const T *) mask->data, (const int32_t *) top_k->data,
+            mask ? (const T *) mask->data : nullptr, (const int32_t *) top_k->data,
             score  ? (const float   *) score->data  : nullptr,
             blocks ? (const int32_t *) blocks->data : nullptr,
             extra  ? (const int32_t *) extra->data  : nullptr,
@@ -128,7 +130,7 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
             blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
             extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0,
-            vec);
+            const_zero, vec);
 }
 
 void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
