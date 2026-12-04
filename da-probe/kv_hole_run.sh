@@ -62,16 +62,26 @@ shutdown_server() {
 }
 trap shutdown_server EXIT INT TERM
 
-# wait until the server answers /health (or gives up)
+# wait until the server has FINISHED LOADING the model and is listening.
+# /health alone is NOT enough: llama-server answers /health 200 while the model
+# is still loading, so a probe that fires then gets 503. We require BOTH the
+# "model loaded" + "listening on" log lines AND a 200 from /health.
 wait_ready() {
-  local tries=90
+  local logf="$1" tries=150
   while [ "$tries" -gt 0 ]; do
-    if curl -s -m 3 "$BASE/health" >/dev/null 2>&1; then
-      return 0
+    # bail early on a hard failure the server logged
+    if grep -aqE "couldn't bind HTTP server socket|GGML_ABORT|error:.*load_model|failed to load" "$logf" 2>/dev/null; then
+      return 1
     fi
-    # bail early if the server died
+    # bail early if the server process died
     if [ -n "$SERVER_PID" ] && ! kill -0 "$SERVER_PID" 2>/dev/null; then
       return 1
+    fi
+    # model load complete + listening
+    if grep -aq "model loaded" "$logf" 2>/dev/null \
+       && grep -aq "listening on" "$logf" 2>/dev/null \
+       && curl -s -m 3 "$BASE/health" >/dev/null 2>&1; then
+      return 0
     fi
     sleep 2
     tries=$((tries - 1))
@@ -93,13 +103,13 @@ launch_arm() {
   "$BIN" $COMMON $evict >"$OUT/${arm}_server.log" 2>&1 &
   SERVER_PID=$!
   log "   pid=$SERVER_PID  log=$OUT/${arm}_server.log"
-  if ! wait_ready; then
+  if ! wait_ready "$OUT/${arm}_server.log"; then
     log "!! server did not become ready - check $OUT/${arm}_server.log"
     tail -20 "$OUT/${arm}_server.log" | tee -a "$SUMMARY"
     shutdown_server
     return 1
   fi
-  log "   ready"
+  log "   ready (model loaded + listening)"
   return 0
 }
 
@@ -120,9 +130,10 @@ log "started  : $(date '+%Y-%m-%d %H:%M:%S')"
 log "NOTE: production unit ($UNIT) must be STOPPED before this (port $PORT free)."
 
 # preflight: port must be free
-if ss -ltn 2>/dev/null | grep -q ":$PORT "; then
-  log "!! port $PORT is still in use - stop the production unit first:"
-  log "   sudo systemctl stop $UNIT"
+if ss -ltnp 2>/dev/null | grep -q ":$PORT "; then
+  log "!! port $PORT is still in use by:"
+  ss -ltnp 2>/dev/null | grep ":$PORT " | tee -a "$SUMMARY"
+  log "   stop the production unit first:  sudo systemctl stop $UNIT"
   exit 1
 fi
 
