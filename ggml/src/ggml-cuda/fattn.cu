@@ -357,6 +357,16 @@ static int64_t kv_min_rows(int64_t n_kv_max, int pct) {
     return (100LL * n_kv_max + pct - 1) / pct;
 }
 
+// mma_q (quant K/V) sparse gather is opt-in: dense in-tile dequant stays the default until the
+// gather is measured against it. f16 K/V is unaffected and keeps gating on the KV-size conditions.
+static bool mma_q_sparse_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("FOCUS_MMA_Q_SPARSE");
+        return env != nullptr && env[0] == '1' && env[1] == '\0';
+    }();
+    return enabled;
+}
+
 // First failed condition of the MMA f16 sparse gate (nullptr = all pass).
 // Shared by the gate and the journal so the dense fallback carries its reason.
 const char * ggml_cuda_flash_attn_ext_mma_f16_sparse_fail(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
@@ -364,6 +374,11 @@ const char * ggml_cuda_flash_attn_ext_mma_f16_sparse_fail(const int cc, const gg
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
+
+    // mma_q: the quant gather variant is compiled but only taken on request.
+    if (K->type != GGML_TYPE_F16 && !mma_q_sparse_enabled()) {
+        return "FOCUS_MMA_Q_SPARSE unset";
+    }
 
     float max_bias = 0.0f;
     float logit_softcap = 0.0f;

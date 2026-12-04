@@ -2197,8 +2197,12 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     if (logit_softcap == 0.0f) {
         constexpr bool use_logit_softcap = false;
 #if !defined(GGML_USE_MUSA)
-        // The sparse MMA gather variant is only instantiated for f16 K/V; quant K/V (mma_q) always runs dense.
-        if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, ncols1, ncols2) && type_K == GGML_TYPE_F16) {
+        // The sparse MMA gather variant is instantiated for f16 K/V and for quant K/V (mma_q).
+        // The quant tile loader reads rows through the same indices list, so the gather needs no
+        // kernel change; whether quant actually takes it is the runtime gate's decision
+        // (FOCUS_MMA_Q_SPARSE), not a compile-time one.
+        if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, ncols1, ncols2) &&
+                (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q5_0 || type_K == GGML_TYPE_Q8_0)) {
             const bool sparse_ok = ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, ncols1, ncols2);
             ggml_cuda_fattn_sparse_gate_log("MMA", sparse_ok, dst, sparse_ok ? nullptr : ggml_cuda_flash_attn_ext_mma_f16_sparse_fail(cc, dst, ncols1, ncols2));
             if (sparse_ok) {
@@ -2231,9 +2235,9 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
             const char * variant_fail;
             if (type_K != GGML_TYPE_F16) {
-                // mma_q: quant KV dequantizes in-tile and reads rows through the kv_rows
-                // cell list (dense, no gather) - the DA sparse gate does not apply.
-                variant_fail = "mma_q quant KV - dense";
+                // A quant type outside the mma_q set (Q4_K, Q6_K, ...): no sparse variant is
+                // compiled for it, so it stays dense on the f16 cast path.
+                variant_fail = "quant KV without sparse variant - dense";
             } else {
                 const char * mma_fail = ggml_cuda_flash_attn_ext_mma_f16_sparse_fail(cc, dst, ncols1, ncols2);
                 variant_fail = mma_fail ? mma_fail : "no sparse kernel variant for this batch";
