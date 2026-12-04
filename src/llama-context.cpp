@@ -954,6 +954,12 @@ void llama_context::sched_reserve() {
 
     const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
 
+    // [TAG_RESERVE_DIAG] A cudaMalloc OOM here names no culprit: print what the worst-case pp graph
+    // was sized for. n_tokens is min(n_ctx, n_ubatch), so it does not grow with -c on its own - if
+    // this line shows the same numbers at two different -c values, the growth came from elsewhere.
+    LLAMA_LOG_INFO("%s: [reserve-diag] n_tokens = %u, n_seqs = %u, n_outputs_pp = %u (n_ctx = %u, n_ubatch = %u)\n",
+            __func__, n_tokens, n_seqs, n_outputs_pp, cparams.n_ctx, cparams.n_ubatch);
+
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
