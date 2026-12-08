@@ -1534,6 +1534,9 @@ public:
     llama_model * model_tgt = nullptr;
 
     mtmd_context * mctx = nullptr;
+    // KV cells one image part occupies, from the loaded mmproj (-1 when unknown).
+    // sigma-strip prices the image parts its text-only estimate cannot see.
+    int image_max_tokens = -1;
     mtmd_helper_cap mtmd_cap = {};
     // note: video_params.ffmpeg_bin_dir points into params_base, which outlives this struct
     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
@@ -1910,6 +1913,12 @@ private:
             int64_t t_start = ggml_time_us();
             mmproj_usage = mtmd_get_memory_usage(mmproj_path.c_str(), mparams);
             mmproj_usage_t_us = ggml_time_us() - t_start;
+
+            // mtmd_get_memory_usage resolves a -1 image_max_tokens from the mmproj
+            // metadata, so this is the per-image KV cost the loader will use. The
+            // ubatch cap below can only lower it; sigma-strip is conservative and
+            // keeps the uncapped number.
+            image_max_tokens = mmproj_usage.image_max_tokens;
         }
 
         // optionally fit mmproj memory usage
@@ -10666,7 +10675,8 @@ void server_routes::init_routes() {
                 params,
                 req,
                 body,
-                params.sigma_strip_mode == "on");
+                params.sigma_strip_mode == "on",
+                ctx_server.image_max_tokens);
         }
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,

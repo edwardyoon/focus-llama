@@ -80,13 +80,20 @@ struct sigma_strip_result {
 //   req:    used only for session resolution (X-Session-Id / user)
 //   body:   the parsed /chat/completions request; with apply=true and mode
 //           "on", body["messages"] is rewritten in place
+//   image_token_cost: KV cells the server spends on one image part (the loaded
+//           mmproj's image_max_tokens). message_text() cannot see images, so
+//           without this an image-bearing session's usage is under-reported by
+//           that much per image and the strip gate never crosses its threshold.
+//           Values <= 0 disable the correction: 0 is the default (non-vision
+//           models, unit tests) and -1 means the model's cost is unresolved.
 // Returns an empty result (and leaves body untouched) when not eligible.
 sigma_strip_result sigma_strip_maybe_rewrite(
         const struct llama_vocab * vocab,
         const common_params & params,
         const server_http_req & req,
         common_json & body,
-        bool apply);
+        bool apply,
+        int64_t image_token_cost = 0);
 
 // Capture the reported prompt-token count of a completed chat response and
 // update the session's est offset: offset = clamp(reported - last_est, 0,

@@ -109,6 +109,28 @@ std::string message_text(const common_json & msg) {
     return out;
 }
 
+// Number of image parts in a message's content array. message_text() only
+// concatenates the text parts, so an image contributes 0 tokens there while
+// the server still spends image_max_tokens KV cells on it — without this the
+// usage estimate under-reports by that much per image and the strip gate
+// never crosses its threshold on image-bearing sessions.
+size_t message_n_images(const common_json & msg) {
+    if (!msg.is_object() || !msg.contains("content")) {
+        return 0;
+    }
+    const common_json & c = msg.at("content");
+    if (!c.is_array()) {
+        return 0;
+    }
+    size_t n = 0;
+    for (auto it = c.begin(); it != c.end(); ++it) {
+        if (json_string_or(*it, "type") == "image_url") {
+            ++n;
+        }
+    }
+    return n;
+}
+
 int64_t message_tokens(const struct llama_vocab * vocab, const common_json & msg) {
     return estimate_tokens(vocab, message_text(msg));
 }
@@ -1365,7 +1387,8 @@ sigma_strip_result sigma_strip_maybe_rewrite(
         const common_params & params,
         const server_http_req & req,
         common_json & body,
-        bool apply) {
+        bool apply,
+        int64_t image_token_cost) {
     sigma_strip_result res;
 
     // steady-clock ms for this request: stamps last_request_ms ([A]) and
@@ -1414,6 +1437,14 @@ sigma_strip_result sigma_strip_maybe_rewrite(
                 continue;
             }
             orig[i] = message_tokens(vocab, msg);
+            // the image parts message_text() skips still occupy KV cells; fold
+            // their cost into orig[i] so tokens_before, savings and the stage-2
+            // K_sum arithmetic all see the same per-message footprint. A model
+            // whose image cost is unresolved reports -1 — leave it unpriced
+            // rather than subtracting tokens.
+            if (image_token_cost > 0) {
+                orig[i] += (int64_t) message_n_images(msg) * image_token_cost;
+            }
             tokens_before += orig[i];
             if (json_string_or(msg, "role") == "tool") {
                 std::string tool;
