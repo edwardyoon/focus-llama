@@ -9668,19 +9668,24 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                         SRV_WRN("kv_offload-holes(hybrid): char->token mapping failed (drift) - no holes this turn (session=%s)\n", kv_session.c_str());
                     }
                     if (map_ok) {
+                        // this block serves both no-chunk paths (da_media and the
+                        // hybrid/recurrent text skip), so the label has to say which
+                        // one fired - "media" alone reads as an image session in the
+                        // journal when it is a hybrid text prompt.
+                        const char * const hole_path = da_media ? "media" : "hybrid";
                         for (auto & seg : evicted_segs) {
                             const int32_t t_lo = da_char_to_token_nearest(offs, seg.range_lo);
                             const int32_t t_hi = da_char_to_token_nearest(offs, seg.range_hi);
                             if (t_lo < 0 || t_hi < 0 || t_hi <= t_lo ||
                                     t_lo >= (int32_t) text_to_arr.size() || t_hi >= (int32_t) text_to_arr.size()) {
-                                SRV_WRN("kv_offload-holes(media): failed to map evicted segment %s to a token range - skipping its hole\n", seg.key.c_str());
+                                SRV_WRN("kv_offload-holes(%s): failed to map evicted segment %s to a token range - skipping its hole\n", hole_path, seg.key.c_str());
                                 continue;
                             }
                             const int32_t kv_lo = (int32_t) task.tokens.pos_next(text_to_arr[t_lo]);
                             const int32_t kv_hi = (int32_t) task.tokens.pos_next(text_to_arr[t_hi]);
                             task.params.kv_hole_pending.push_back({ kv_lo, kv_hi });
-                            SRV_INF("kv_offload-holes(media): pending hole %s -> kv [%d, %d) (%d)\n",
-                                    seg.key.c_str(), kv_lo, kv_hi, kv_hi - kv_lo);
+                            SRV_INF("kv_offload-holes(%s): pending hole %s -> kv [%d, %d) (%d)\n",
+                                    hole_path, seg.key.c_str(), kv_lo, kv_hi, kv_hi - kv_lo);
                         }
                     }
                     // the slot learns its kv_session from this (the cut ledger is
@@ -9871,24 +9876,14 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                             auto header_len = [](int32_t num) -> size_t {
                                 return (size_t) (15 + (int) std::to_string(num).size()); // "[Magic Chunk N]\n"
                             };
-                            // header_pos is in modified space (final char offset after
-                            // all header insertions, da-layout.cpp). seg.range_lo/hi is
-                            // in original space (kv_offload_evict on the unmodified
-                            // prompt). Comparing the two directly misses headers: a
-                            // header at original h_i sits at modified H_i = h_i +
-                            // sum_{j<i} len_j >= h_i, so H_i <= p skips a header that
-                            // h_i <= p would count -> under-shift -> hole lo drifts
-                            // early. Convert each header back to original space first
-                            // (the i-th header's modified offset minus the lengths of
-                            // the i-1 headers before it), then compare in original space.
-                            std::vector<size_t> header_orig(layout.header_pos.size());
-                            {
-                                size_t acc = 0;
-                                for (size_t i = 0; i < layout.header_pos.size(); i++) {
-                                    header_orig[i] = layout.header_pos[i] - acc;
-                                    acc += header_len((int32_t) (i + 1));
-                                }
-                            }
+                            // header_pos is in ORIGINAL-text space (da-layout.h:
+                            // "original-text position (before header insertion)"), the
+                            // same space seg.range_lo/hi is in (kv_offload_evict runs on
+                            // the unmodified prompt), so the comparison below is
+                            // space-consistent. The shift it adds is what carries the
+                            // original offset into the modified space offs indexes.
+                            // header_pos_mod is the modified-space variant and is used
+                            // where the caller maps through offs directly.
                             auto mod_pos = [&](size_t p) -> size_t {
                                 size_t shift = 0;
                                 for (size_t i = 0; i < layout.header_pos.size(); i++) {
