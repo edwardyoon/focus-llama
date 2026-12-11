@@ -56,6 +56,7 @@ enum llm_fused_op {
     LLM_FUSED_OP_TOP_K_MASK,
     LLM_FUSED_OP_LIGHTNING_INDEXER,
     LLM_FUSED_OP_TOP_K_MASK_ZERO, // TOP_K_MASK with a NULL mask, the kept cells being a constant 0
+    LLM_FUSED_OP_CONV_2D_DW,
 };
 
 enum llm_ffn_op_type : int {
