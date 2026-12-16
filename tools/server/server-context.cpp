@@ -3107,7 +3107,7 @@ private:
                 resident_base + 1 >= ctx_limit;
             if (!params_base.ctx_shift && (ctx_full || buf_full || est_full)) {
                 slot.truncated      = true;
-                slot.stop           = STOP_TYPE_LIMIT;
+                slot.stop           = STOP_TYPE_LIMIT_CONTEXT;
                 slot.has_next_token = false;
 
                 if (buf_full) {
