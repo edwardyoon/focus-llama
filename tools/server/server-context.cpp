@@ -7502,10 +7502,18 @@ private:
                             // Chunk] block. One merged interval = one recall block.
                             std::vector<std::pair<int32_t, int32_t>> ov;
                             for (const auto & hole : slot.kv_hole_ranges) {
-                                const int32_t olo = std::max(cr.first, (int32_t) hole.first);
-                                int32_t       ohi = std::min(cr.second, (int32_t) hole.second);
+                                int32_t olo = std::max(cr.first, (int32_t) hole.first);
+                                int32_t ohi = std::min(cr.second, (int32_t) hole.second);
                                 if (ohi > n_prompt) ohi = n_prompt;
-                                if (ohi > olo) ov.push_back({ olo, ohi });
+                                if (ohi <= olo) continue;
+                                // The hole is the whole message (opener..terminator) while the chunk starts
+                                // after the message header: pull the cut header into this recall, otherwise
+                                // <|start|>ROLE<|message|> stays missing from the KV after refill.
+                                // Bounded gap so a hole spanning several chunks never over-recalls.
+                                if (olo == cr.first && hole.first < cr.first && cr.first - hole.first <= 8) {
+                                    olo = hole.first;
+                                }
+                                ov.push_back({ olo, ohi });
                             }
                             std::sort(ov.begin(), ov.end());
                             // Merge ONLY on next.lo <= current.hi (touching or
