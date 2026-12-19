@@ -1507,14 +1507,6 @@ struct common_prompt_checkpoint {
     llama_pos pos_min;
     llama_pos pos_max;
 
-    // kv-offload-holes: the applied hole ledger at checkpoint save time. A
-    // hole-cut checkpoint whose holes are NOT recorded would restore a KV with
-    // gaps while the position label (pos_max) still reflects the full token
-    // count, misaligning position space and KV cell space (the stage-1 crash /
-    // stage-3 loop root cause). Recording the holes lets the restore path
-    // re-apply them and keeps the ledger consistent with the physical KV.
-    std::vector<std::pair<llama_pos, llama_pos>> holes;
-
     common_state_data data_tgt;
     common_state_data data_dft;
 

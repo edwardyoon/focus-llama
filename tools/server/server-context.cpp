@@ -3906,16 +3906,6 @@ private:
 
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        // kv-offload-holes: record the applied hole ledger at save time so the
-        // restore path can re-apply the holes and keep the position label
-        // (pos_max) consistent with the physical KV cell space. Without this a
-        // hole-cut checkpoint restores a KV with gaps while pos_max still
-        // reflects the full token count (the stage-1 crash / stage-3 loop root
-        // cause). Only fully-cut holes (the ledger) are recorded; the
-        // progressive in-flight progress is re-derived from the ledger on
-        // restore.
-        cur.holes = slot.kv_hole_ranges;
-
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
@@ -3932,10 +3922,7 @@ private:
     // checkpoints are appended to the slot save file, after the llama state payload
     // they cannot be recreated from the final state alone (a recurrent state cannot be rewound)
     static constexpr uint32_t SLOT_CKPT_MAGIC   = 0x504b4353; // "SCKP"
-    // version 2: each checkpoint records its applied hole ledger (kv-offload-holes),
-    // so a hole-cut checkpoint can be restored with the holes re-applied. Version 1
-    // files are still accepted (holes read as empty) for backward compatibility.
-    static constexpr uint32_t SLOT_CKPT_VERSION = 2;
+    static constexpr uint32_t SLOT_CKPT_VERSION = 1;
 
     static bool ckpt_read(std::ifstream & ifs, void * dst, size_t size, size_t & n_read) {
         if (!ifs.read((char *) dst, size)) {
@@ -3992,9 +3979,6 @@ private:
             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
             ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
-            // kv-offload-holes: record the applied hole ledger so a hole-cut
-            // checkpoint restores with its holes re-applied (version 2)
-            ckpt_write_buf(ofs, cur.holes, n_written);
             ckpt_write_buf(ofs, cur.data_tgt,  n_written);
             ckpt_write_buf(ofs, cur.data_dft,  n_written);
             ckpt_write_buf(ofs, cur.data_spec, n_written);
@@ -4024,9 +4008,7 @@ private:
         if (!ckpt_read(ifs, &magic, sizeof(magic), n_read) || magic != SLOT_CKPT_MAGIC) {
             return 0;
         }
-        // version 1 (no hole ledger) and version 2 (hole ledger) are both accepted;
-        // a version-1 appendix reads holes as empty (holes were not recorded).
-        if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version < 1 || version > SLOT_CKPT_VERSION ||
+        if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_CKPT_VERSION ||
             !ckpt_read(ifs, &count,   sizeof(count),   n_read)) {
             SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
             return 0;
@@ -4038,19 +4020,8 @@ private:
             cur.id_task = -1; // not created by a task - marks a checkpoint restored from a slot file
             if (!ckpt_read(ifs, &cur.n_tokens, sizeof(cur.n_tokens), n_read) ||
                 !ckpt_read(ifs, &cur.pos_min,  sizeof(cur.pos_min),  n_read) ||
-                !ckpt_read(ifs, &cur.pos_max,  sizeof(cur.pos_max),  n_read)) {
-                SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
-                return 0;
-            }
-            // kv-offload-holes: read the hole ledger (version 2). Version 1 files
-            // have no hole field - read as empty (holes were not recorded).
-            if (version >= 2) {
-                if (!ckpt_read_buf(ifs, cur.holes, n_avail, n_read)) {
-                    SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
-                    return 0;
-                }
-            }
-            if (!ckpt_read_buf(ifs, cur.data_tgt,  n_avail, n_read) ||
+                !ckpt_read(ifs, &cur.pos_max,  sizeof(cur.pos_max),  n_read) ||
+                !ckpt_read_buf(ifs, cur.data_tgt,  n_avail, n_read) ||
                 !ckpt_read_buf(ifs, cur.data_dft,  n_avail, n_read) ||
                 !ckpt_read_buf(ifs, cur.data_spec, n_avail, n_read)) {
                 SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
@@ -5546,19 +5517,6 @@ private:
                                             slot.mem.seq_rm_checked(slot.id, -1, -1);
                                             reuse = {};
                                         } else {
-                                            // kv-offload-holes: re-apply the checkpoint's recorded hole
-                                            // ledger so the restored KV matches the position label. A
-                                            // hole-cut checkpoint restores a KV with gaps; without
-                                            // re-applying the holes the position space (full token
-                                            // count) and the KV cell space (gapped) misalign, causing
-                                            // the stage-1 crash / stage-3 loop. The ledger is the
-                                            // source of truth for which ranges are cut.
-                                            if (!cur.holes.empty()) {
-                                                slot.kv_hole_ranges = cur.holes;
-                                                slot.kv_holes_active = true;
-                                                SLT_INF_DBG(slot, "kv-hole-diag: checkpoint restored with %zu hole(s) re-applied to ledger (pos_min=%d pos_max=%d n_past=%d)\n",
-                                                        cur.holes.size(), cur.pos_min, cur.pos_max, reuse.n_past);
-                                            }
                                             SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                         }
                                     }
@@ -5733,22 +5691,6 @@ private:
                                         n_deferred++;
                                         continue;
                                     }
-                                    // kv-offload-holes window-based cut: a hole may only be cut when
-                                    // it lies fully outside the SWA window of the current position.
-                                    // Cutting a hole inside the window would remove KV cells the
-                                    // current batch's attention still reads (the stage-3 loop / crash
-                                    // root cause). current_pos is the next position to be written
-                                    // (n_past); the window covers [current_pos - n_swa + 1, current_pos].
-                                    // A hole is safe iff its end (r.second) is at or below the window
-                                    // start, i.e. r.second <= current_pos - n_swa + 1. With n_swa == 0
-                                    // (recurrent / swa_full) the window concept does not apply and the
-                                    // hole is always cut (existing behavior).
-                                    if (n_swa > 0 && r.second > n_past - n_swa + 1) {
-                                        n_deferred++;
-                                        SLT_INF_DBG(slot, "kv-hole-diag: deferred hole [%d, %d) - inside SWA window (n_past=%d n_swa=%d window_start=%d)\n",
-                                                r.first, r.second, n_past, n_swa, n_past - n_swa + 1);
-                                        continue;
-                                    }
                                     // fail-open (kv-offload never aborts the server): a range that is no longer
                                     // removable is typically already cut (e.g. a checkpoint restored the KV with
                                     // the hole while the ledger entry was lost or differs) - re-cutting is a no-op,
@@ -5904,42 +5846,9 @@ private:
                     // truncate any tokens that are beyond n_past for this slot
                     const llama_pos p0 = slot.prompt.tokens.pos_next();
 
-                    // kv-hole-diag: truncate entry state — p0, ledger holes, and the KV max pos
-                    // BEFORE the seq_rm, so the journal shows whether a hole-cut checkpoint was
-                    // restored and whether p0 sits inside a hole (the stage-3 loop signature).
-                    {
-                        const llama_pos pmax_before = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.kv_seq());
-                        int32_t n_holes_in = 0;
-                        llama_pos hole_lo = -1, hole_hi = -1;
-                        for (const auto & r : slot.kv_hole_ranges) {
-                            if (r.first < p0 && p0 <= r.second) { // p0 inside hole
-                                n_holes_in++;
-                                if (hole_lo < 0) { hole_lo = r.first; hole_hi = r.second; }
-                            }
-                        }
-                        SLT_INF_DBG(slot, "kv-hole-diag: truncate entry p0=%d prompt.n_tokens=%d pmax_before=%d ledger=%zu p0_in_hole=%d hole=[%d,%d) pending=%zu\n",
-                                (int) p0, slot.prompt.n_tokens(), (int) pmax_before, slot.kv_hole_ranges.size(),
-                                n_holes_in, (int) hole_lo, (int) hole_hi, slot.task->params.kv_hole_pending.size());
-                    }
-
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
-                    // kv-offload-holes truncate guard: p0 must not fall inside an applied hole.
-                    // If a hole-cut checkpoint was restored without its holes re-applied (or the
-                    // ledger was lost), p0 can land inside a hole and the tail seq_rm would leave a
-                    // position gap (the stage-1 crash / stage-3 loop). Wipe and re-prefill from 0
-                    // as the fail-open fallback rather than corrupting the KV.
-                    bool rm_ok = true;
-                    for (const auto & r : slot.kv_hole_ranges) {
-                        if (r.first < p0 && p0 <= r.second) {
-                            SLT_WRN(slot, "kv-offload-holes: truncate p0=%d falls inside hole [%d, %d) - wiping sequence and re-prefilling from 0\n", (int) p0, (int) r.first, (int) r.second);
-                            rm_ok = false;
-                            break;
-                        }
-                    }
-                    if (rm_ok) {
-                        rm_ok = slot.mem.seq_rm_checked(slot.kv_seq(), p0, -1);
-                    }
+                    bool rm_ok = slot.mem.seq_rm_checked(slot.kv_seq(), p0, -1);
                     if (rm_ok && p0 > 0) {
                         // a hole-cut checkpoint keeps only a tail cell past the hole; if the
                         // truncate removed it, the next batch at p0 would leave a position gap
@@ -6591,16 +6500,6 @@ private:
             for (size_t i = 0; i < slot.kv_hole_progress.size(); ++i) {
                 auto & h = slot.kv_hole_progress[i];
                 const llama_pos a = std::max(h.lo, h.applied_until);
-                // kv-offload-holes window-based cut: a hole may only be cut when
-                // it lies fully outside the SWA window of the current position
-                // (done). Cutting a hole inside the window would remove KV cells
-                // the current batch's attention still reads. A hole is safe iff
-                // its end (h.hi) is at or below the window start, i.e.
-                // h.hi <= done - n_swa + 1. With n_swa == 0 (recurrent / swa_full)
-                // the window concept does not apply and the hole is always cut.
-                if (n_swa > 0 && h.hi > done - n_swa + 1) {
-                    continue; // inside the window - defer to the n_past path
-                }
                 // cut up to done-1, not done: a range with p1 > cell.pos
                 // (cell.pos = done-1 after this batch) straddles the
                 // recurrent tail and enters the rollback branch, which a
