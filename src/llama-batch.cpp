@@ -494,9 +494,18 @@ bool llama_batch_allocr::init(
             const llama_pos p0 = mem ? mem->seq_pos_max(s) : -1;
 
             if (p0 >= 0) {
+                // kv-offload-holes: allow forward position gaps (Y > X + 1) when the
+                // model context has holes (non-hybrid, non-recurrent KV). Holes mode
+                // does not re-base positions, so a gap is the expected state after a
+                // truncate that removes a hole-cut checkpoint's tail. Overlap (Y <= X)
+                // remains an error in all cases.
                 bool ok = true;
 
-                if (seq_pos_min(s) != p0 + 1) {
+                if (seq_pos_min(s) <= p0) {
+                    // overlap: always an error
+                    ok = false;
+                } else if (seq_pos_min(s) != p0 + 1 && !mem->allow_pos_gap) {
+                    // forward gap: error only when not explicitly allowed
                     ok = false;
                 }
 

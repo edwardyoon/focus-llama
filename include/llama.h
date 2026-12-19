@@ -871,6 +871,14 @@ extern "C" {
             llama_memory_t mem,
               llama_seq_id seq_id);
 
+    // kv-offload-holes: allow forward position gaps (Y > X + 1) in batch position
+    // checks. Set when the KV cache has holes (non-hybrid, non-recurrent). Holes mode
+    // does not re-base positions, so a gap after a truncate is the expected state.
+    // Overlap (Y <= X) remains an error regardless. Default: false (consecutive only).
+    LLAMA_API void llama_memory_set_allow_pos_gap(
+            llama_memory_t mem,
+            bool allow);
+
     // Returns the number of free cells in the memory
     // Return -1 if the memory does not track cell occupancy
     LLAMA_API int32_t llama_memory_n_free_cells(

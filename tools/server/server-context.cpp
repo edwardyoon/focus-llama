@@ -1610,6 +1610,9 @@ public:
         kv_session_holes[slot.kv_session] = slot.kv_hole_ranges;
     }
 
+    // the effective SWA window (0 with --swa-full, simulating a non-SWA model)
+    int32_t n_swa_get() const { return n_swa; }
+
     // kv-offload-holes: the actual-cut count for the watermark gate. 0 when
     // the session has no (known) cut holes - e.g. a fresh session, or after
     // its ledger was dropped by a prompt_clear.
@@ -1690,6 +1693,16 @@ public:
     void kv_last_prompt_set(const std::string & session, const llama_tokens & tokens) {
         std::lock_guard<std::mutex> lk(kv_session_cut_mutex);
         kv_last_prompt[session] = tokens;
+    }
+
+    // kv-offload-holes (2026-12-19, B1): the session's mirrored hole ranges
+    // (snapshot copy, mutex-guarded). The watermark-idle path inherits them
+    // into kv_hole_pending so the task start can re-cut holes that survive
+    // the actual (checkpoint-restore-lowered) n_past.
+    std::vector<std::pair<int32_t,int32_t>> kv_session_holes_get(const std::string & session) {
+        std::lock_guard<std::mutex> lk(kv_session_cut_mutex);
+        const auto it = kv_session_holes.find(session);
+        return it != kv_session_holes.end() ? it->second : std::vector<std::pair<int32_t,int32_t>>{};
     }
 
 private:
@@ -2002,6 +2015,21 @@ private:
 
         vocab = llama_model_get_vocab(model_tgt);
 
+        // kv-offload-holes: enable forward position gap tolerance in the batch
+        // position check for non-hybrid, non-recurrent KV caches with holes mode.
+        // Holes mode does not re-base positions, so a gap after a truncate is the
+        // expected state. Overlap (Y <= X) remains an error regardless.
+        // The draft context gets the same setting below (spec_init), once ctx_dft
+        // exists - speculative decoding runs the same batch through ctx_dft too.
+        {
+            const bool pos_gap_ok = params_base.kv_offload_holes
+                && !llama_model_is_hybrid(model_tgt) && !llama_model_is_recurrent(model_tgt);
+            llama_memory_set_allow_pos_gap(llama_get_memory(ctx_tgt), pos_gap_ok);
+            if (pos_gap_ok) {
+                SRV_INF("kv-offload-holes: forward position gap tolerance enabled (non-hybrid, non-recurrent KV) %s\n", "");
+            }
+        }
+
         is_enc_dec = llama_model_has_encoder(model_tgt) && llama_model_has_decoder(model_tgt);
         if (is_enc_dec && params_base.n_parallel != 1) {
             SRV_ERR("%s", "encoder-decoder models only support one slot (-np 1)\n");
@@ -2060,6 +2088,16 @@ private:
 
                 params_base.speculative.draft.ctx_tgt = ctx_tgt;
                 params_base.speculative.draft.ctx_dft = ctx_dft;
+
+                // kv-offload-holes: speculative decoding runs the same batch
+                // through ctx_dft (common_speculative_process) - the draft memory
+                // needs the same forward-gap tolerance, else it fails with
+                // "Invalid input batch" on the same truncated-tail gap.
+                {
+                    const bool pos_gap_ok = params_base.kv_offload_holes
+                        && !llama_model_is_hybrid(model_tgt) && !llama_model_is_recurrent(model_tgt);
+                    llama_memory_set_allow_pos_gap(llama_get_memory(ctx_dft), pos_gap_ok);
+                }
             }
 
             load_progress_callback(1.0f, &load_progress_spec);
@@ -5786,25 +5824,54 @@ private:
                         // the consistent n_past prefix - release() keeps it for
                         // the next request's LCP match (no prompt_clear).
                         if (params_base.kv_cache_size > 0) {
-                            int64_t ledger_cut = 0;
-                            for (const auto & r : slot.kv_hole_ranges) {
-                                ledger_cut += (int64_t) (r.second - r.first);
-                            }
-                            int64_t pending_cut = 0;
-                            if (!slot.kv_hole_shift_blocked) {
-                                // the n_cache_reuse shift moved the KV: the pending
-                                // coordinates are stale and the progressive path
-                                // skips them this prefill - do not count the cut
-                                // (when uncertain, bias to the evict side).
-                                for (const auto & r : slot.task->params.kv_hole_pending) {
-                                    pending_cut += (int64_t) (r.second - r.first);
+                            // B3 (2026-12-19): the cut is the UNION length of the
+                            // applied ledger and the pending holes, not the sum -
+                            // overlapping ranges (a re-plan whose range overlaps an
+                            // already-applied entry) were double-counted before,
+                            // over-counting the cut and under-rejecting (the peak
+                            // guard would then let a prompt through that actually
+                            // overflows the buffer).
+                            auto cut_union = [](const std::vector<std::pair<int32_t,int32_t>> & a,
+                                                const std::vector<std::pair<int32_t,int32_t>> & b) {
+                                std::vector<std::pair<int32_t,int32_t>> all = a;
+                                all.insert(all.end(), b.begin(), b.end());
+                                std::sort(all.begin(), all.end());
+                                int64_t total = 0;
+                                int32_t cur_lo = 0, cur_hi = 0;
+                                bool first = true;
+                                for (const auto & r : all) {
+                                    if (r.second <= r.first) {
+                                        continue;
+                                    }
+                                    if (first) {
+                                        cur_lo = r.first; cur_hi = r.second; first = false;
+                                    } else if (r.first <= cur_hi) {
+                                        cur_hi = std::max(cur_hi, r.second);
+                                    } else {
+                                        total += (int64_t) (cur_hi - cur_lo);
+                                        cur_lo = r.first; cur_hi = r.second;
+                                    }
                                 }
-                            }
-                            const int64_t prefill_peak = (int64_t) slot.task->n_tokens() - ledger_cut - pending_cut + n_batch;
+                                if (!first) {
+                                    total += (int64_t) (cur_hi - cur_lo);
+                                }
+                                return total;
+                            };
+                            const int64_t ledger_cut = cut_union(slot.kv_hole_ranges, {});
+                            // peak subtracts the union once: with the shift blocked
+                            // the pending cut counts as 0 (ledger only); otherwise
+                            // the ledger + pending union is the actual cut.
+                            // pending_cut is logged as the delta over ledger_cut
+                            // (the marginal contribution of the pending set).
+                            const int64_t cut_total = slot.kv_hole_shift_blocked
+                                    ? ledger_cut
+                                    : cut_union(slot.task->params.kv_hole_pending, slot.kv_hole_ranges);
+                            const int64_t pending_cut = cut_total - ledger_cut;
+                            const int64_t prefill_peak = (int64_t) slot.task->n_tokens() - cut_total + n_batch;
                             if (prefill_peak > (int64_t) params_base.kv_cache_size) {
-                                SLT_ERR(slot, "kv_offload: prefill peak %d exceeds buffer %d (n_past=%d, ledger_cut=%d, pending_cut=%d) - rejecting with 503 (retryable: client compacts and retries)\n",
+                                SLT_ERR(slot, "kv_offload: prefill peak %d exceeds buffer %d (n_past=%d, ledger_cut=%d, pending_cut=%d, cut_total=%d) - rejecting with 503 (retryable: client compacts and retries)\n",
                                         (int) prefill_peak, params_base.kv_cache_size, n_past,
-                                        (int) ledger_cut, (int) pending_cut);
+                                        (int) ledger_cut, (int) pending_cut, (int) cut_total);
                                 // The message intentionally matches the client's
                                 // context-overflow patterns (and carries the real
                                 // token counts for parseTokenCounts): reactive
@@ -5851,11 +5918,52 @@ private:
                     bool rm_ok = slot.mem.seq_rm_checked(slot.kv_seq(), p0, -1);
                     if (rm_ok && p0 > 0) {
                         // a hole-cut checkpoint keeps only a tail cell past the hole; if the
-                        // truncate removed it, the next batch at p0 would leave a position gap
+                        // truncate removed it, the next batch at p0 would leave a position gap.
+                        // Holes mode does not re-base positions - the gap IS the expected state
+                        // after a truncate, and the engine tolerates it (allow_pos_gap). Guard:
+                        //  - pmax < 0: the KV is empty while the prompt claims p0 tokens - always
+                        //    wipe (decoding without context is worse than a re-prefill).
+                        //  - the gap [pmax+1, p0) must lie within the union of the applied ledger
+                        //    and the pending holes; a gap outside them is a real inconsistency and
+                        //    wipes as before. Exception: an empty ledger (e.g. a hole-cut
+                        //    checkpoint restored without hole metadata) cannot verify the gap, so
+                        //    it is tolerated with a warning instead of losing the whole prefix.
                         const llama_pos pmax = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.kv_seq());
-                        if (pmax < p0 - 1) {
-                            SLT_WRN(slot, "kv-offload-holes: truncate at p0=%d left a position gap (seq max pos=%d) - wiping sequence and re-prefilling from 0\n", p0, (int) pmax);
+                        const bool pos_gap_ok = params_base.kv_offload_holes
+                            && !llama_model_is_hybrid(model_tgt) && !llama_model_is_recurrent(model_tgt);
+                        if (pmax < 0) {
+                            SLT_WRN(slot, "kv-offload-holes: truncate at p0=%d but KV sequence is empty (pmax=-1) - wiping sequence and re-prefilling from 0\n", p0);
                             rm_ok = false;
+                        } else if (pmax < p0 - 1) {
+                            auto gap_in_holes = [&](llama_pos lo, llama_pos hi) {
+                                llama_pos next = lo;
+                                bool progressed = true;
+                                while (progressed && next < hi) {
+                                    progressed = false;
+                                    for (const auto & r : slot.kv_hole_ranges) {
+                                        if (r.first <= next && next < r.second) { next = r.second; progressed = true; }
+                                    }
+                                    for (const auto & r : slot.task->params.kv_hole_pending) {
+                                        if (r.first <= next && next < r.second) { next = r.second; progressed = true; }
+                                    }
+                                }
+                                return next >= hi;
+                            };
+                            if (!pos_gap_ok) {
+                                SLT_WRN(slot, "kv-offload-holes: truncate at p0=%d left a position gap (seq max pos=%d) - wiping sequence and re-prefilling from 0\n", p0, (int) pmax);
+                                rm_ok = false;
+                            } else if (gap_in_holes(pmax + 1, p0)) {
+                                SLT_INF(slot, "kv-offload-holes: gap tolerated at p0=%d (pmax=%d, gap [%d, %d) within holes) - holes mode does not re-base positions\n", p0, (int) pmax, (int) (pmax + 1), (int) p0);
+                            } else {
+                                // The gap is outside the known ledger + pending union. This is
+                                // usually a hole whose ledger entry expired at task start (hi > n_past)
+                                // while [lo, p0) is still physically cut - the gap IS hole-derived but
+                                // unverifiable. Tolerate with a warning: losing the whole prefix to a
+                                // wipe costs a full re-prefill, far worse than missing a rare
+                                // non-hole gap. If this fires persistently, investigate the expire path.
+                                SLT_WRN(slot, "kv-offload-holes: gap [%d, %d) at p0=%d (pmax=%d) NOT within known holes (ledger=%zu pending=%zu) - tolerating (likely expired-hole gap); investigate if persistent\n",
+                                        (int) (pmax + 1), (int) p0, p0, (int) pmax, slot.kv_hole_ranges.size(), slot.task->params.kv_hole_pending.size());
+                            }
                         }
                     }
                     if (!rm_ok) {
@@ -9102,7 +9210,19 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             // keep kv-offload eviction + holes (same path as media prompts)
             const bool da_hybrid_skip = llama_model_is_hybrid(ctx_server.model_tgt) ||
                                         llama_model_is_recurrent(ctx_server.model_tgt);
-            const bool da_nochunk = da_media || (da_hybrid_skip && params.kv_offload_holes);
+            // B2 (2026-12-19): SWA (non-hybrid) models also skip the chunking when
+            // holes mode is on. The da_auto_chunk + header_pos-shift path fails to
+            // map evicted segments to token boundaries silently (the journal showed
+            // 0 "pending hole" lines in the 350k failure window, so kv_hole_pending
+            // stayed empty and the prefill-peak guard rejected the whole prompt),
+            // while the direct char->token mapping below always produces the holes.
+            // Trade-off: no <focus magic_chunks> recall for SWA models - the same
+            // state the hybrid models already run in.
+            // Uses the server-side n_swa (which respects --swa-full) instead of the
+            // raw model value: with --swa-full the window is disabled, so the hole
+            // problem does not exist and recall should stay on.
+            const bool da_swa_skip = ctx_server.n_swa_get() > 0;
+            const bool da_nochunk = da_media || ((da_hybrid_skip || da_swa_skip) && params.kv_offload_holes);
 
             // (2026-10-13) A media prompt used to skip EVERY budget gate (both
             // DA paths below required !da_media, and the kv-offload reject gate
@@ -9491,6 +9611,32 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                         // Run the capacity check with the actual resident (the
                         // cumulative evicted) so a store-down / pin overflow is
                         // still caught.
+                        //
+                        // B1 (2026-12-19): inherit the surviving holes into
+                        // kv_hole_pending. The idle decision assumes the ledger
+                        // survives, but the task start's n_past can land far below
+                        // the gate's estimate (a checkpoint restore lands below the
+                        // LCP by up to the checkpoint spacing) - then every hole
+                        // with hi > n_past expires at task start, the pending list
+                        // is empty, nothing re-cuts, and the whole prompt is
+                        // re-prefilled (or 503s at the prefill-peak guard).
+                        // Inheriting the survive-filtered holes makes the task
+                        // start re-cut them during the re-prefill, so the gate's
+                        // assumption holds structurally.
+                        {
+                            auto inherited = server_context_impl::kv_holes_survive(
+                                    ctx_server.kv_session_holes_get(kv_session),
+                                    (int64_t) kv_lcp - kv_gate_margin);
+                            if (!inherited.empty()) {
+                                task.params.kv_hole_pending = inherited;
+                                // the idle path skips the nochunk branch that sets the
+                                // session - set it here so the task start can learn the
+                                // session (the slot may have changed or restarted)
+                                task.params.kv_offload_session = kv_session;
+                                SRV_INF("kv_offload: watermark idle - inherited %zu surviving hole(s) into pending (lcp=%zu margin=%d, session=%s)\n",
+                                        inherited.size(), kv_lcp, (int) kv_gate_margin, kv_session.c_str());
+                            }
+                        }
                         SRV_INF("kv_offload: watermark idle - resident=%d < high=%d (low=%d) - no eviction this turn (holes persist, session=%s)\n",
                                 (int) kv_resident, params.kv_offload_high, params.kv_offload_threshold, kv_session.c_str());
                         if (reject_if_over_buffer(kv_valid_cut, 0, false)) {

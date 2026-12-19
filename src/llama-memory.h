@@ -152,6 +152,12 @@ struct llama_memory_i {
     // return -1 if the memory has no recurrent component, or the sequence is empty
     virtual llama_pos seq_pos_max_recr(llama_seq_id /* seq_id */) const { return -1; }
 
+    // kv-offload-holes: allow forward position gaps (Y > X + 1) in batch position
+    // checks. Set when the KV cache has holes (non-hybrid, non-recurrent). Holes mode
+    // does not re-base positions, so a gap after a truncate is the expected state.
+    // Overlap (Y <= X) remains an error regardless. Default: false (consecutive only).
+    bool allow_pos_gap = false;
+
     // the position at which a PARTIAL_ONLY state snapshot of the sequence can be
     // resumed - the label a checkpoint of the partial state must record.
     // default: the overall maximum position (the partial snapshot covers the whole cache);
