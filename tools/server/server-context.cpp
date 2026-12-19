@@ -5901,6 +5901,20 @@ private:
                                 }
                                 slot.kv_hole_peak_resident = (int32_t) hole_first - ledger_span;
                                 kv_session_cut_update(slot);
+                                // invalidate checkpoints that cover the rewound region -
+                                // a checkpoint whose pos_max >= hole_first reflects a
+                                // hole-cut KV state; restoring it again would rewind the
+                                // same range forever (muse-glimmer pure-SWA loop)
+                                for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end();) {
+                                    const auto & cur = **it;
+                                    if (cur.pos_max >= hole_first) {
+                                        SLT_INF(slot, "erased checkpoint invalidated by rewind (pos_min = %d, pos_max = %d, hole_first = %d)\n",
+                                                cur.pos_min, cur.pos_max, (int) hole_first);
+                                        it = slot.prompt.checkpoints.erase(it);
+                                    } else {
+                                        ++it;
+                                    }
+                                }
                                 SLT_INF(slot, "kv-offload-holes: rewound truncate from p0=%d to hole start %d (seq max pos kept) - re-prefilling from the hole, prefix preserved\n",
                                         p0, (int) hole_first);
                                 rewound = true;
