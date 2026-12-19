@@ -9931,6 +9931,24 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                                 }
                                 return p + shift;
                             };
+                            // Message-opener / terminator token ids for the hole
+                            // alignment invariant below, resolved from the vocab
+                            // (both pipe spacings) instead of hardcoding ids.
+                            std::unordered_set<llama_token> opener_ids, term_ids;
+                            {
+                                const int32_t n_vocab = llama_vocab_n_tokens(ctx_server.vocab);
+                                for (llama_token id = 0; id < n_vocab; id++) {
+                                    const char * t = llama_vocab_get_text(ctx_server.vocab, id);
+                                    if (!t) continue;
+                                    const std::string text(t);
+                                    if (text == "< |start|>" || text == "< |start|>") {
+                                        opener_ids.insert(id);
+                                    } else if (text == "< |eot|>" || text == "< |eot|>" ||
+                                               text == "< |eom|>" || text == "< |eom|>") {
+                                        term_ids.insert(id);
+                                    }
+                                }
+                            }
                             for (size_t seg_i = 0; seg_i < evicted_segs.size(); seg_i++) {
                                 const auto & seg = evicted_segs[seg_i];
                                 const int32_t lo = da_char_to_token_nearest(offs, mod_pos(seg.range_lo));
@@ -9939,35 +9957,20 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                                     SRV_WRN_DBG("kv-offload-holes: failed to map evicted segment %s to a token range - skipping its hole\n", seg.key.c_str());
                                     continue;
                                 }
-                                // Align the hole with the chunk token ranges (the design
-                                // contract: the hole boundary coincides with the chunk
-                                // boundary, da-layout.cpp). da_auto_chunk packs each
-                                // evicted piece as its own chunk(s), and
-                                // task.params.da_chunks is the ground truth the DA paths
-                                // (FOCUS keep, n_kv_max) consume. The char->token snap of
-                                // the evict bound can drift a few tokens from the
-                                // header-derived chunk edge (2026-11-25: the hole started
-                                // 3 tokens inside the scaffold and ended 3 tokens short
-                                // of the chunk end - the scaffold edge was physically
-                                // cut, and the chunk tail stayed resident in the FOCUS
-                                // read set).
-                                int32_t h_lo = lo, h_hi = hi;
-                                if (seg_i < layout.evict_chunk_span.size()) {
-                                    const auto & sp = layout.evict_chunk_span[seg_i];
-                                    if (sp.first >= 1 && sp.second >= sp.first &&
-                                            sp.second <= (int32_t) task.params.da_chunks.size()) {
-                                        h_lo = task.params.da_chunks[sp.first - 1].first;
-                                        h_hi = task.params.da_chunks[sp.second - 1].second;
-                                    }
-                                }
-                                if (h_lo < 0 || h_hi <= h_lo) {
-                                    SRV_WRN("kv-offload-holes: aligned hole for %s is empty - keeping the mapped range\n", seg.key.c_str());
-                                    h_lo = lo;
-                                    h_hi = hi;
-                                }
-                                if (h_lo != lo || h_hi != hi) {
-                                    SRV_INF("kv-offload-holes: hole %s aligned to chunk token range: mapped [%d, %d) -> [%d, %d)\n",
-                                            seg.key.c_str(), lo, hi, h_lo, h_hi);
+                                // Hole = the evicted message range itself
+                                // (opener < |start|> .. terminator < |eot|>/< |eom|>),
+                                // not the header-to-header chunk span: the chunk span
+                                // leaves the message opener resident and cuts the next
+                                // message's opener instead. da_auto_chunk already packs
+                                // each evicted piece as its own chunk, so the content
+                                // boundary is preserved either way.
+                                const int32_t h_lo = lo, h_hi = hi;
+                                if (!opener_ids.empty() && !term_ids.empty() &&
+                                    h_hi <= (int32_t) toks.size() &&
+                                    (opener_ids.count(toks[h_lo]) == 0 ||
+                                     term_ids.count(toks[h_hi - 1]) == 0)) {
+                                    SRV_WRN("kv-offload-holes: hole [%d,%d) not message-aligned (first=%d last=%d)\n",
+                                            h_lo, h_hi, (int) toks[h_lo], (int) toks[h_hi - 1]);
                                 }
                                 task.params.kv_hole_pending.push_back({ h_lo, h_hi });
                                 SRV_INF_DBG("kv-offload-holes: pending hole %s -> tokens [%d, %d) (%d tokens)\n",
