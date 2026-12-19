@@ -5848,7 +5848,17 @@ private:
 
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
-                    if (!slot.mem.seq_rm_checked(slot.kv_seq(), p0, -1)) {
+                    bool rm_ok = slot.mem.seq_rm_checked(slot.kv_seq(), p0, -1);
+                    if (rm_ok && p0 > 0) {
+                        // a hole-cut checkpoint keeps only a tail cell past the hole; if the
+                        // truncate removed it, the next batch at p0 would leave a position gap
+                        const llama_pos pmax = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.kv_seq());
+                        if (pmax < p0 - 1) {
+                            SLT_WRN(slot, "kv-offload-holes: truncate at p0=%d left a position gap (seq max pos=%d) - wiping sequence and re-prefilling from 0\n", p0, (int) pmax);
+                            rm_ok = false;
+                        }
+                    }
+                    if (!rm_ok) {
                         // fail-open (the server never aborts on a cache inconsistency): the
                         // recurrent state cannot be rolled back to n_past - e.g. a context
                         // checkpoint whose recurrent state is newer than its position label
