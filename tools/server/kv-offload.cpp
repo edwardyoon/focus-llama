@@ -1,11 +1,11 @@
 #include "kv-offload.h"
 
+#include "chat-msg-scan.h"   // rendered-prompt message scanner (ChatML + muse dialects)
 #include "http.h"            // common_http_client (cpp-httplib)
 #include "server-common.h"   // SRV_WRN; transitively common.h (common_tokenize), llama.h, json.h
 #include "server-http.h"     // server_http_req (full definition)
 
 #include <cctype>            // tolower
-#include <regex>             // std::regex, std::sregex_iterator
 #include <utility>           // std::move
 
 // Diagnostic helper (2026-11-15, evict-boundary log only): the first n bytes of
@@ -244,18 +244,10 @@ bool kv_offload_evict(
         int32_t retain) {
     if (threshold <= 0 || total_tokens <= threshold + retain) return false;
 
-    struct msg_t { size_t start; size_t role_end; std::string role; };
-    std::vector<msg_t> msgs;
-    {
-        static const std::regex msg_re(R"(<\|im_start\|>([a-zA-Z_]+)\n)");
-        for (std::sregex_iterator it(text.cbegin(), text.cend(), msg_re), end; it != end; ++it) {
-            msg_t m;
-            m.start    = (size_t) it->position(0);
-            m.role_end = m.start + (size_t) it->length(0);
-            m.role     = (*it)[1].str();
-            msgs.push_back(m);
-        }
-    }
+    // ChatML (< |im_start|>ROLE\n) and muse (< |start|>ROLE< |message|>)
+    // dialects; see chat-msg-scan.h. A template in neither dialect yields
+    // no messages and the eviction fails open below.
+    const std::vector<chat_msg_bound> msgs = chat_msg_scan(text);
     if (msgs.size() < 3 || msgs[0].role != "system") return false;
 
     // first user message = the task anchor (original request); last user = the

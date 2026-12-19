@@ -1,5 +1,6 @@
 #include "da-layout.h"
 
+#include "chat-msg-scan.h"  // rendered-prompt message scanner (ChatML + muse dialects)
 #include "common.h"
 #include "server-common.h"
 
@@ -245,18 +246,16 @@ bool da_scan_prompt(
     // boundary can be live, so a dead block always fails open instead of
     // hijacking the layout (attention pinned to summary fragments).
     //
-    // Anchor = end of the last "<|im_start|>user\n" boundary (qwen-family
-    // template; da_auto_chunk relies on the same shape). Tool results
-    // render as "<|im_start|>tool" (OpenAI role "tool"), so tool turns do
-    // not move the anchor. A prompt without any user boundary (non-qwen
-    // template) falls back to the legacy last-footer walk below.
+    // Anchor = content start of the last user message, in either rendered
+    // dialect (ChatML "< |im_start|>user\n" or muse
+    // "< |start|>user< |message|>"); da_auto_chunk relies on the same
+    // scanner. Tool turns are their own role, so they do not move the
+    // anchor. A prompt without any user message falls back to the legacy
+    // last-footer walk below.
     size_t anchor = std::string::npos;
-    {
-        static const std::string user_bnd = "<|im_start|>user\n";
-        size_t p = text.find(user_bnd);
-        while (p != std::string::npos) {
-            anchor = p + user_bnd.size();
-            p = text.find(user_bnd, p + user_bnd.size());
+    for (const auto & m : chat_msg_scan(text)) {
+        if (m.role == "user") {
+            anchor = m.role_end;
         }
     }
 
@@ -485,19 +484,10 @@ da_auto_layout da_auto_chunk(const llama_vocab * vocab, const std::string & text
         const std::string & scaffold_file) {
     da_auto_layout out;
 
-    // chat template message boundaries: <\|im_start\|>ROLE\n
-    struct msg_t { size_t start; size_t role_end; std::string role; };
-    std::vector<msg_t> msgs;
-    {
-        static const std::regex msg_re(R"(<\|im_start\|>([a-zA-Z_]+)\n)");
-        for (std::sregex_iterator it(text.cbegin(), text.cend(), msg_re), end; it != end; ++it) {
-            msg_t m;
-            m.start    = (size_t) it->position(0);
-            m.role_end = m.start + (size_t) it->length(0);
-            m.role     = (*it)[1].str();
-            msgs.push_back(m);
-        }
-    }
+    // chat template message boundaries, either dialect (ChatML
+    // "< |im_start|>ROLE\n" or muse "< |start|>ROLE< |message|>");
+    // see chat-msg-scan.h.
+    const std::vector<chat_msg_bound> msgs = chat_msg_scan(text);
     if (msgs.size() < 3 || msgs[0].role != "system") {
         return out;  // not a rendered qwen chat prompt - leave vanilla
     }
@@ -862,21 +852,34 @@ da_auto_layout da_auto_chunk(const llama_vocab * vocab, const std::string & text
     // template tail and generation starts from the model's normal turn
     // position. Appending after the opener instead makes the model emit
     // EOS immediately (A/B verified on Bonsai-8B: n_gen=1 vs n_gen=64).
-    // Non-qwen shapes keep the legacy tail append. The tags are assembled
+    // Shapes in neither dialect keep the legacy tail append. The tags are assembled
     // from parts because the full tokens do not survive inline editing.
     // Logic verified by da-probe/da_placement_test.cpp (7/7 PASS).
-    const std::string user_term = std::string("<") + "|im_end|" + ">";
-    const std::string asst_open = std::string("<") + "|im_start|>assistant\n";
+    // Insert before the last message's terminator, at the end of the user
+    // content, so the rendered prompt continues with exactly the template
+    // tail. ChatML: terminator < |im_end|> before the final
+    // "< |im_start|>assistant\n" opener. muse: terminator < |eot|> before
+    // the bare "< |start|>assistant" generation opener. The tags are
+    // assembled from parts because the full tokens do not survive inline
+    // editing. Logic verified by da-probe/da_placement_test.cpp (7/7 PASS).
+    const std::pair<std::string, std::string> tails[] = {
+        { std::string("<") + "|im_end|>",  std::string("<") + "|im_start|>assistant\n" },
+        { std::string("<") + "|eot|>",     std::string("<") + "|start|>assistant" },
+    };
     // instr_pos is in the post-header-insertion coordinate space
     // (modified carries the headers at this point)
     size_t instr_pos = modified.size();
-    const size_t opener = modified.rfind(asst_open);
-    if (opener != std::string::npos) {
+    for (const auto & [term_tok, open_tok] : tails) {
+        const size_t opener = modified.rfind(open_tok);
+        if (opener == std::string::npos) {
+            continue;
+        }
         // the terminator must end at or before the opener start
-        const size_t limit = opener >= user_term.size() ? opener - user_term.size() : 0;
-        const size_t term = modified.rfind(user_term, limit);
+        const size_t limit = opener >= term_tok.size() ? opener - term_tok.size() : 0;
+        const size_t term = modified.rfind(term_tok, limit);
         if (term != std::string::npos) {
             instr_pos = term;
+            break;
         }
     }
     out.filler = { instr_pos, instr_pos + instruction.size() };
