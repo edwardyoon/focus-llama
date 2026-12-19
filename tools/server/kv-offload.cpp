@@ -251,14 +251,14 @@ bool kv_offload_evict(
     if (msgs.size() < 3 || msgs[0].role != "system") return false;
 
     // first user message = the task anchor (original request); last user = the
-    // current question. Both are protected from eviction (see evict_start below).
+    // current question. Both are protected from eviction (see below).
     size_t first_user = 0, last_user = 0;
     for (size_t i = 0; i < msgs.size(); i++) {
         if (msgs[i].role != "user") continue;
         if (first_user == 0) first_user = i;
         last_user = i;
     }
-    if (first_user == 0 || last_user < 2) return false;
+    if (first_user == 0) return false;
 
     auto n_tok = [&](const std::string & s) -> int32_t {
         return (int32_t) common_tokenize(vocab, s, true, true).size();
@@ -270,16 +270,42 @@ bool kv_offload_evict(
     };
 
     // Evict from the oldest middle message forward until under the threshold
-    // + retain margin (retain = minimum recent tokens kept in the KV, 0 = current).
-    // The system message (index 0) is never evicted. The first user message
-    // (the task anchor) is pinned by default - eviction starts after it;
-    // with release_pin it becomes a normal candidate (eviction starts at it).
+    // + retain margin. The system message (index 0) is never evicted. The
+    // first user message (the task anchor) is pinned by default - eviction
+    // starts after it; with release_pin it becomes a normal candidate.
+    //
+    // The evictable range ends at a recent tail, NOT at last_user: in the
+    // muse dialect tool results are a separate "tool" role, so during a
+    // long autonomous turn last_user stays fixed at the turn's initial
+    // message while reasoning/tool history accumulates after it - bounding
+    // by last_user made that history unevictable and resident grew
+    // unbounded. Protect instead: the current question (last_user, skipped
+    // below), the most recent message, and the last `retain` tokens
+    // (retain already means "recent tokens kept in the KV"). Everything
+    // older is evictable. Holes are per-range, so a plan that skips
+    // last_user stays valid.
     const size_t evict_start = release_pin ? first_user : first_user + 1;
-    if (evict_start >= last_user) return false;  // nothing between start and last user
+    size_t evict_end = msgs.size();
+    if (retain > 0) {
+        int32_t acc = 0;
+        while (evict_end > evict_start && acc < retain) {
+            evict_end--;
+            auto [lo, hi] = msg_range(evict_end);
+            acc += n_tok(text.substr(lo, hi - lo));
+        }
+    }
+    // Never hole the most recent message; if it is a tool result, protect
+    // its preceding call too so tool call/result pairs are never split.
+    if (evict_end >= msgs.size()) evict_end = msgs.size() - 1;
+    while (evict_end > evict_start && msgs[evict_end].role == "tool") {
+        evict_end--;
+    }
+    if (evict_start >= evict_end) return false;
     int32_t remaining = total_tokens;
     std::vector<size_t> evict_idx;
-    for (size_t i = evict_start; i < last_user; i++) {
+    for (size_t i = evict_start; i < evict_end; i++) {
         if (remaining <= threshold + retain) break;
+        if (i == last_user) continue;  // current question stays resident
         auto [lo, hi] = msg_range(i);
         if (hi <= lo) continue;
         evict_idx.push_back(i);
