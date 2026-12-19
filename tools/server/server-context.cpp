@@ -5915,26 +5915,52 @@ private:
 
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
+                    // For iSWA memories seq_pos_max reports only the SWA window
+                    // cache, so pmax < 0 after the truncate means "SWA window
+                    // empty", not "KV empty" - a fully holed SWA window is the
+                    // normal state of a checkpoint saved mid progressive prefill.
+                    // The guard therefore judges on bmax (base cache maximum):
+                    // bmax < 0 is the only true "KV empty" signal. Capture the
+                    // pre-truncate values so a wipe can be classified:
+                    // *_before == -1 means the restored checkpoint already had
+                    // an empty window, *_before >= 0 means the truncate removed
+                    // the only cells (all >= p0).
+                    const llama_pos pmax_before = params_base.kv_offload_holes
+                        ? llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.kv_seq()) : -2;
+                    const llama_pos bmax_before = params_base.kv_offload_holes
+                        ? llama_memory_seq_pos_max_base(llama_get_memory(ctx_tgt), slot.kv_seq()) : -2;
                     bool rm_ok = slot.mem.seq_rm_checked(slot.kv_seq(), p0, -1);
                     if (rm_ok && p0 > 0) {
                         // a hole-cut checkpoint keeps only a tail cell past the hole; if the
                         // truncate removed it, the next batch at p0 would leave a position gap.
                         // Holes mode does not re-base positions - the gap IS the expected state
                         // after a truncate, and the engine tolerates it (allow_pos_gap). Guard:
-                        //  - pmax < 0: the KV is empty while the prompt claims p0 tokens - always
-                        //    wipe (decoding without context is worse than a re-prefill).
-                        //  - the gap [pmax+1, p0) must lie within the union of the applied ledger
-                        //    and the pending holes; a gap outside them is a real inconsistency and
-                        //    wipes as before. Exception: an empty ledger (e.g. a hole-cut
-                        //    checkpoint restored without hole metadata) cannot verify the gap, so
-                        //    it is tolerated with a warning instead of losing the whole prefix.
+                        //  - bmax < 0: the base KV is empty while the prompt claims p0
+                        //    tokens - always wipe (decoding without context is worse
+                        //    than a re-prefill).
+                        //  - the gap [bmax+1, p0) must lie within the union of the applied
+                        //    ledger and the pending holes; a gap outside them is a real
+                        //    inconsistency and wipes as before. Exception: an empty ledger
+                        //    (e.g. a hole-cut checkpoint restored without hole metadata)
+                        //    cannot verify the gap, so it is tolerated with a warning
+                        //    instead of losing the whole prefix.
+                        //  - pmax < 0 with bmax >= p0 - 1: only the SWA window is empty
+                        //    (inside a hole) while the base cache is populated - tolerate.
                         const llama_pos pmax = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.kv_seq());
+                        const llama_pos bmax = llama_memory_seq_pos_max_base(llama_get_memory(ctx_tgt), slot.kv_seq());
+                        if (params_base.kv_offload_holes && (pmax < p0 - 1 || bmax < p0 - 1)) {
+                            SLT_INF(slot, "kv-offload-holes: trunc-diag p0=%d pmax_before=%d pmax_after=%d bmax_before=%d bmax_after=%d pos_min=%d cached=%d ledger=%zu pending=%zu ckpt_n=%zu\n",
+                                    p0, (int) pmax_before, (int) pmax, (int) bmax_before, (int) bmax,
+                                    (int) llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.kv_seq()),
+                                    slot.prompt.n_tokens(), slot.kv_hole_ranges.size(),
+                                    slot.task->params.kv_hole_pending.size(), slot.prompt.checkpoints.size());
+                        }
                         const bool pos_gap_ok = params_base.kv_offload_holes
                             && !llama_model_is_hybrid(model_tgt) && !llama_model_is_recurrent(model_tgt);
-                        if (pmax < 0) {
-                            SLT_WRN(slot, "kv-offload-holes: truncate at p0=%d but KV sequence is empty (pmax=-1) - wiping sequence and re-prefilling from 0\n", p0);
+                        if (bmax < 0) {
+                            SLT_WRN(slot, "kv-offload-holes: truncate at p0=%d but base KV sequence is empty (bmax=-1) - wiping sequence and re-prefilling from 0\n", p0);
                             rm_ok = false;
-                        } else if (pmax < p0 - 1) {
+                        } else if (bmax < p0 - 1) {
                             auto gap_in_holes = [&](llama_pos lo, llama_pos hi) {
                                 llama_pos next = lo;
                                 bool progressed = true;
@@ -5950,10 +5976,10 @@ private:
                                 return next >= hi;
                             };
                             if (!pos_gap_ok) {
-                                SLT_WRN(slot, "kv-offload-holes: truncate at p0=%d left a position gap (seq max pos=%d) - wiping sequence and re-prefilling from 0\n", p0, (int) pmax);
+                                SLT_WRN(slot, "kv-offload-holes: truncate at p0=%d left a position gap (base max pos=%d) - wiping sequence and re-prefilling from 0\n", p0, (int) bmax);
                                 rm_ok = false;
-                            } else if (gap_in_holes(pmax + 1, p0)) {
-                                SLT_INF(slot, "kv-offload-holes: gap tolerated at p0=%d (pmax=%d, gap [%d, %d) within holes) - holes mode does not re-base positions\n", p0, (int) pmax, (int) (pmax + 1), (int) p0);
+                            } else if (gap_in_holes(bmax + 1, p0)) {
+                                SLT_INF(slot, "kv-offload-holes: gap tolerated at p0=%d (bmax=%d, gap [%d, %d) within holes) - holes mode does not re-base positions\n", p0, (int) bmax, (int) (bmax + 1), (int) p0);
                             } else {
                                 // The gap is outside the known ledger + pending union. This is
                                 // usually a hole whose ledger entry expired at task start (hi > n_past)
@@ -5961,8 +5987,19 @@ private:
                                 // unverifiable. Tolerate with a warning: losing the whole prefix to a
                                 // wipe costs a full re-prefill, far worse than missing a rare
                                 // non-hole gap. If this fires persistently, investigate the expire path.
-                                SLT_WRN(slot, "kv-offload-holes: gap [%d, %d) at p0=%d (pmax=%d) NOT within known holes (ledger=%zu pending=%zu) - tolerating (likely expired-hole gap); investigate if persistent\n",
-                                        (int) (pmax + 1), (int) p0, p0, (int) pmax, slot.kv_hole_ranges.size(), slot.task->params.kv_hole_pending.size());
+                                SLT_WRN(slot, "kv-offload-holes: gap [%d, %d) at p0=%d (bmax=%d) NOT within known holes (ledger=%zu pending=%zu) - tolerating (likely expired-hole gap); investigate if persistent\n",
+                                        (int) (bmax + 1), (int) p0, p0, (int) bmax, slot.kv_hole_ranges.size(), slot.task->params.kv_hole_pending.size());
+                            }
+                        } else if (pmax < 0) {
+                            // SWA window empty but base cache populated to p0 - 1:
+                            // the window lies inside a hole (normal holes-mode
+                            // state). SWA layers attend over resident cells only,
+                            // which is exactly the hole semantics.
+                            if (pos_gap_ok) {
+                                SLT_INF(slot, "kv-offload-holes: SWA window empty at p0=%d (base populated, bmax=%d) - tolerated\n", p0, (int) bmax);
+                            } else {
+                                SLT_WRN(slot, "kv-offload-holes: truncate at p0=%d left SWA window empty (bmax=%d) without gap tolerance - wiping sequence and re-prefilling from 0\n", p0, (int) bmax);
+                                rm_ok = false;
                             }
                         }
                     }

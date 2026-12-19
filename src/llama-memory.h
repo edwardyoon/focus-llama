@@ -166,6 +166,13 @@ struct llama_memory_i {
     // hole-cut or truncated attention side)
     virtual llama_pos seq_pos_max_partial(llama_seq_id seq_id) const { return seq_pos_max(seq_id); }
 
+    // maximum position in the base (non-SWA) cache. For memories whose
+    // seq_pos_max reports only the SWA window (llama_kv_cache_iswa), this is
+    // the base cache's own maximum - the discriminator between "SWA window
+    // fully holed" (normal holes-mode state) and "base cache empty" (real
+    // loss). Default: same as seq_pos_max (single-cache memories).
+    virtual llama_pos seq_pos_max_base(llama_seq_id seq_id) const { return seq_pos_max(seq_id); }
+
     // number of free cells in the memory
     // return -1 if the memory does not track cell occupancy
     virtual int32_t n_free_cells() const { return -1; }

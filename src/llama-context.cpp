@@ -5415,6 +5415,16 @@ llama_pos llama_memory_seq_pos_max_partial(
     return mem->seq_pos_max_partial(seq_id);
 }
 
+llama_pos llama_memory_seq_pos_max_base(
+        llama_memory_t mem,
+          llama_seq_id seq_id) {
+    if (!mem) {
+        return -1;
+    }
+
+    return mem->seq_pos_max_base(seq_id);
+}
+
 void llama_memory_set_allow_pos_gap(
         llama_memory_t mem,
         bool allow) {

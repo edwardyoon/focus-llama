@@ -871,6 +871,16 @@ extern "C" {
             llama_memory_t mem,
               llama_seq_id seq_id);
 
+    // Returns the largest position present in the base (non-SWA) cache for
+    // the specified sequence. For iSWA memories, llama_memory_seq_pos_max()
+    // reports only the SWA window cache, so this distinguishes "SWA window
+    // fully holed" from "base cache empty". Identical to
+    // llama_memory_seq_pos_max() for single-cache memories.
+    // Return -1 if the sequence is empty
+    LLAMA_API llama_pos llama_memory_seq_pos_max_base(
+            llama_memory_t mem,
+              llama_seq_id seq_id);
+
     // kv-offload-holes: allow forward position gaps (Y > X + 1) in batch position
     // checks. Set when the KV cache has holes (non-hybrid, non-recurrent). Holes mode
     // does not re-base positions, so a gap after a truncate is the expected state.
