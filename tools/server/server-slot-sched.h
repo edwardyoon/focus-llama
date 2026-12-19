@@ -50,12 +50,7 @@ struct server_prompt {
     // n_swa: 0 if a state must end right before the next token (no SWA, or recurrent)
     // pos_min: min position of the live state
     // n_past == 0 without a checkpoint means that nothing can be reused
-    // kv_holes: pending kv-offload holes [lo, hi) in position space. A checkpoint whose
-    // pos_max falls inside a hole (or on its first resident cell, hi) is skipped: its
-    // blob may hold a hole-cut KV whose only cell past the hole is the one the
-    // truncate removes, leaving a position gap. nullptr = no hole filter.
-    server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min, bool state_exact = false,
-                                  const std::vector<std::pair<int32_t, int32_t>> * kv_holes = nullptr) const;
+    server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min, bool state_exact = false) const;
 };
 
 struct server_prompt_data {

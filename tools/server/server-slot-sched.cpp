@@ -10,8 +10,7 @@
 // server_prompt
 //
 
-server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min, bool state_exact,
-                                             const std::vector<std::pair<int32_t, int32_t>> * kv_holes) const {
+server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min, bool state_exact) const {
     server_prompt_reuse res;
     res.n_past   = n_prefix;
     res.pos_next = tokens.pos_next(n_prefix);
@@ -45,17 +44,6 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
             // workaround for [TAG_CHECKPOINTS_FIX_POS_MIN]
             if (cur.pos_max > res.pos_next) {
                 return false;
-            }
-            if (kv_holes) {
-                // hole-cut checkpoint: pos_max inside a hole, or on the first
-                // resident cell past it (pos_max == hi), leaves a position gap
-                // once the truncate removes that cell - skip it so an earlier,
-                // pre-hole checkpoint is used instead
-                for (const auto & h : *kv_holes) {
-                    if (h.first <= cur.pos_max && cur.pos_max <= h.second) {
-                        return false;
-                    }
-                }
             }
             return cur.pos_min < pos_min_thold || cur.pos_min == 0;
         }
