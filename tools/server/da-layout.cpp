@@ -42,13 +42,38 @@
 std::vector<size_t> da_token_offsets_lenient(const llama_vocab * vocab, const std::string & text, const llama_tokens & tokens) {
     std::vector<size_t> offsets(tokens.size() + 1);
     offsets[0] = 0;
-    std::string concat;
-    concat.reserve(text.size());
+    // Walk the text with a cursor instead of concatenating pieces blindly:
+    // a token whose piece is not present at the cursor (e.g. a BOS inserted
+    // by add_special, or a special marker spelled with the other pipe
+    // spacing) would otherwise inflate every later offset by a constant,
+    // and da_char_to_token_nearest would snap every boundary a few tokens
+    // early. Anchoring keeps offsets exact whenever the round trip holds.
+    const llama_token bos = llama_vocab_bos(vocab);
+    size_t pos = 0;
     for (size_t i = 0; i < tokens.size(); i++) {
-        concat += common_token_to_piece(vocab, tokens[i], true);
-        offsets[i + 1] = concat.size();
+        const std::string piece = common_token_to_piece(vocab, tokens[i], true);
+        if (!piece.empty() && pos <= text.size() && text.compare(pos, piece.size(), piece) == 0) {
+            pos += piece.size();
+        } else if (tokens[i] == bos) {
+            // inserted by add_special, not present in the text: zero width
+        } else {
+            // special marker with the other pipe spacing ("< |start|>" vs
+            // "< |start|>"): count the spelling actually present in the text
+            std::string variant;
+            if (piece.rfind("< |", 0) == 0) {
+                variant = "<|" + piece.substr(3);
+            } else if (piece.rfind("<|", 0) == 0) {
+                variant = "< |" + piece.substr(2);
+            }
+            if (!variant.empty() && pos <= text.size() && text.compare(pos, variant.size(), variant) == 0) {
+                pos += variant.size();
+            } else {
+                pos += piece.size();  // lenient fallback, as before
+            }
+        }
+        offsets[i + 1] = pos;
     }
-    const size_t drift = (concat.size() > text.size()) ? (concat.size() - text.size()) : (text.size() - concat.size());
+    const size_t drift = (pos > text.size()) ? (pos - text.size()) : (text.size() - pos);
     if (text.size() > 0 && drift * 100 > text.size()) {
         return {};
     }
