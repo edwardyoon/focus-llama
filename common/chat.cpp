@@ -45,6 +45,13 @@ static std::string format_time(const std::chrono::system_clock::time_point & now
     return res;
 }
 
+// invariant: tokens.size() == text.size(); a missing token array means "no token ids"
+static void chat_input_sync(common_chat_input & in) {
+    if (in.tokens.size() != in.text.size()) {
+        in.tokens.assign(in.text.size(), LLAMA_TOKEN_NULL);
+    }
+}
+
 static json safe_args_parse(const std::string & to_parse) {
     std::string stripped = to_parse;
     if (to_parse.at(0) == '"' && to_parse.at(to_parse.length() - 1) == '"') {
@@ -2010,8 +2017,11 @@ void common_chat_input::append(const std::string & piece, llama_token token) {
 }
 
 void common_chat_input::append(const common_chat_input & chunk) {
-    tokens.insert(tokens.end(), chunk.tokens.begin(), chunk.tokens.end());
-    text += chunk.text;
+    chat_input_sync(*this);
+    common_chat_input c = chunk;
+    chat_input_sync(c);
+    tokens.insert(tokens.end(), c.tokens.begin(), c.tokens.end());
+    text += c.text;
 }
 
 void common_chat_input::truncate(size_t pos) {
@@ -2022,20 +2032,26 @@ void common_chat_input::truncate(size_t pos) {
 }
 
 common_chat_input common_chat_input::substr(size_t pos, size_t n) const {
+    common_chat_input src = *this;
+    chat_input_sync(src);
     common_chat_input out;
-    out.text = text.substr(pos, n);
-    out.tokens.assign(tokens.begin() + pos, tokens.begin() + pos + out.size());
+    out.text = src.text.substr(pos, n);
+    out.tokens.assign(src.tokens.begin() + pos, src.tokens.begin() + pos + out.size());
     return out;
 }
 
 void common_chat_input::prepend(const std::string & prefix) {
+    chat_input_sync(*this);
     tokens.insert(tokens.begin(), prefix.size(), LLAMA_TOKEN_NULL);
     text = prefix + text;
 }
 
 void common_chat_input::prepend(const common_chat_input & prefix) {
-    tokens.insert(tokens.begin(), prefix.tokens.begin(), prefix.tokens.end());
-    text = prefix.text + text;
+    chat_input_sync(*this);
+    common_chat_input p = prefix;
+    chat_input_sync(p);
+    tokens.insert(tokens.begin(), p.tokens.begin(), p.tokens.end());
+    text = p.text + text;
 }
 
 common_chat_input common_chat_input_tokenize(const llama_vocab * vocab, const std::string & text) {
