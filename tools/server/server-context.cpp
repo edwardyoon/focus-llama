@@ -5478,7 +5478,17 @@ private:
                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
                                 }
 
-                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min, ctx_tgt_state_exact());
+                                // kv-offload-holes: prefer a checkpoint that ends before
+                                // any pending hole - a checkpoint whose pos_max falls
+                                // inside a hole restores a hole-cut KV that the truncate
+                                // then gaps. If no pre-hole checkpoint exists, fall back
+                                // to the latest one and let the truncate rewind to the
+                                // hole start instead of wiping the sequence.
+                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min, ctx_tgt_state_exact(),
+                                                                   &slot.task->params.kv_hole_pending);
+                                if (reuse.n_past == 0 && !reuse.ckpt && !slot.task->params.kv_hole_pending.empty()) {
+                                    reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min, ctx_tgt_state_exact());
+                                }
 
                                 if (reuse.ckpt) {
                                     const auto & cur = *reuse.ckpt;
@@ -5848,8 +5858,59 @@ private:
 
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
-                    bool rm_ok = slot.mem.seq_rm_checked(slot.kv_seq(), p0, -1);
-                    if (rm_ok && p0 > 0) {
+                    // kv-offload-holes: p0 inside a hole means the truncate would
+                    // remove the hole's only tail cell and leave a position gap
+                    // (next batch at p0, seq max pos = hole.first - 1). Rewind to
+                    // the hole start instead of wiping: the prefix before the hole
+                    // stays resident and only the hole and what follows is
+                    // re-prefilled (progressive apply re-cuts the holes). This must
+                    // be a single seq_rm before the p0 truncate - a second seq_rm
+                    // after it would hit the recurrent pending-rollback guard.
+                    bool rewound = false;
+                    {
+                        llama_pos hole_first = -1;
+                        auto consider = [&](llama_pos lo, llama_pos hi) {
+                            if (lo > 0 && lo < p0 && hi >= p0 && lo > hole_first) {
+                                hole_first = lo;
+                            }
+                        };
+                        if (slot.task && !slot.kv_hole_shift_blocked) {
+                            for (const auto & r : slot.task->params.kv_hole_pending) {
+                                consider((llama_pos) r.first, (llama_pos) r.second);
+                            }
+                        }
+                        for (const auto & r : slot.kv_hole_ranges) {
+                            consider(r.first, r.second);
+                        }
+                        if (hole_first > 0) {
+                            if (slot.mem.seq_rm_checked(slot.kv_seq(), hole_first, -1) &&
+                                    llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.kv_seq()) == hole_first - 1) {
+                                const size_t n_keep = slot.prompt.tokens.size_up_to_pos(hole_first);
+                                slot.prompt.tokens.keep_first(n_keep);
+                                slot.stats.n_prompt_cached = (int32_t) n_keep;
+                                slot.kv_hole_ranges.erase(
+                                    std::remove_if(slot.kv_hole_ranges.begin(), slot.kv_hole_ranges.end(),
+                                                   [&](const auto & r) { return r.first >= hole_first; }),
+                                    slot.kv_hole_ranges.end());
+                                if (slot.kv_hole_ranges.empty()) {
+                                    slot.kv_holes_active = false;
+                                }
+                                int32_t ledger_span = 0;
+                                for (const auto & r : slot.kv_hole_ranges) {
+                                    ledger_span += (int32_t) (r.second - r.first);
+                                }
+                                slot.kv_hole_peak_resident = (int32_t) hole_first - ledger_span;
+                                kv_session_cut_update(slot);
+                                SLT_INF(slot, "kv-offload-holes: rewound truncate from p0=%d to hole start %d (seq max pos kept) - re-prefilling from the hole, prefix preserved\n",
+                                        p0, (int) hole_first);
+                                rewound = true;
+                            } else {
+                                SLT_WRN(slot, "kv-offload-holes: rewind to hole start %d failed (recurrent rollback) - wiping sequence and re-prefilling from 0\n", (int) hole_first);
+                            }
+                        }
+                    }
+                    bool rm_ok = rewound || slot.mem.seq_rm_checked(slot.kv_seq(), p0, -1);
+                    if (!rewound && rm_ok && p0 > 0) {
                         // a hole-cut checkpoint keeps only a tail cell past the hole; if the
                         // truncate removed it, the next batch at p0 would leave a position gap
                         const llama_pos pmax = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.kv_seq());
