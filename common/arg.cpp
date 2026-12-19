@@ -1516,6 +1516,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             if (params.cpuparams.n_threads <= 0) {
                 params.cpuparams.n_threads = std::thread::hardware_concurrency();
             }
+            params.moe_cache_fit_keep.threads = true;
         }
     ).set_env("LLAMA_ARG_THREADS"));
     add_opt(common_arg(
@@ -1526,6 +1527,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             if (params.cpuparams_batch.n_threads <= 0) {
                 params.cpuparams_batch.n_threads = std::thread::hardware_concurrency();
             }
+            params.moe_cache_fit_keep.threads_batch = true;
         }
     ));
     add_opt(common_arg(
@@ -1665,6 +1667,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("logical maximum batch size (default: %d)", params.n_batch),
         [](common_params & params, int value) {
             params.n_batch = value;
+            params.moe_cache_fit_keep.n_batch = true;
         }
     ).set_env("LLAMA_ARG_BATCH"));
     add_opt(common_arg(
@@ -1672,6 +1675,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("physical maximum batch size (default: %d)", params.n_ubatch),
         [](common_params & params, int value) {
             params.n_ubatch = value;
+            params.moe_cache_fit_keep.n_ubatch = true;
         }
     ).set_env("LLAMA_ARG_UBATCH"));
     add_opt(common_arg(
@@ -2033,6 +2037,36 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_FOCUS_MEMORY_TOKEN").set_examples({ LLAMA_EXAMPLE_SERVER }));
     add_opt(common_arg(
+        {"-cdisk", "--cache-disk"}, "PATH",
+        "experimental: directory of the disk prompt cache: the prompts that are dropped from the RAM cache are saved there and loaded back when needed, also after a restart (default: disabled, requires cache-ram)",
+        [](common_params & params, const std::string & value) {
+            if (!fs_is_directory(value)) {
+                throw std::invalid_argument("not a directory: " + value);
+            }
+            params.cache_disk_path = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-max-size"}, "N",
+        string_format("set the maximum size of the disk prompt cache directory in MiB, the oldest files are removed first (default: %d, -1 - no limit)", params.cache_disk_max_size_mib),
+        [](common_params & params, int value) {
+            if (value == 0 || value < -1) {
+                throw std::invalid_argument("cache-disk-max-size must be positive or -1 (no limit)");
+            }
+            params.cache_disk_max_size_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_MAX_SIZE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-min-tokens"}, "N",
+        string_format("minimum number of tokens for a prompt to be saved to the disk prompt cache, and to gain when one is loaded, fewer tokens are faster to process again than to load (default: %d)", params.cache_disk_min_tokens),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-disk-min-tokens must be non-negative");
+            }
+            params.cache_disk_min_tokens = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",
@@ -2048,6 +2082,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_idle_slots = value;
         }
     ).set_env("LLAMA_ARG_CACHE_IDLE_SLOTS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--kv-unified-preempt"},
+        {"--no-kv-unified-preempt"},
+        string_format("when the unified KV cache is full, pause the newest request and recompute it later instead of failing (default: %s, requires unified KV)", params.kv_unified_preempt ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.kv_unified_preempt = value;
+        }
+    ).set_env("LLAMA_ARG_KV_UNIFIED_PREEMPT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--context-shift"},
         {"--no-context-shift"},
@@ -3011,6 +3053,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             else if (value == "mmap+mlock") { params.load_mode = LLAMA_LOAD_MODE_MMAP_MLOCK; }
             else if (value == "dio")        { params.load_mode = LLAMA_LOAD_MODE_DIRECT_IO;  }
             else { throw std::invalid_argument("invalid value"); }
+            params.moe_cache_fit_keep.load_mode = true;
         }
     ).set_env("LLAMA_ARG_LOAD_MODE"));
     add_opt(common_arg(
@@ -3099,8 +3142,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             params.moe_cache_cpu_share = share;
+            params.moe_cache_fit_keep.cpu_share = true;
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
+    add_opt(common_arg(
+        {"--moe-cache-fit"},
+        "pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size",
+        [](common_params & params) {
+            params.moe_cache_fit = true;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_FIT"));
     add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
