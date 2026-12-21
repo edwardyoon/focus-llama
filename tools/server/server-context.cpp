@@ -2020,9 +2020,9 @@ private:
             image_max_tokens = mmproj_usage.image_max_tokens;
         }
 
-        // optionally fit mmproj memory usage
+        // optionally fit mmproj memory usage, also read by --moe-cache-fit as its margin
         // on resume params_base already holds the margin from the first load
-        if (has_mmproj && params_base.fit_params && !is_resume) {
+        if (has_mmproj && (params_base.fit_params || params_base.moe_cache_fit) && !is_resume) {
             const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
             const int64_t t_elapsed = mmproj_usage_t_us;
             if (!mmproj_mem.empty()) {
