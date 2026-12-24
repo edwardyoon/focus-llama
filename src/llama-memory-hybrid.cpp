@@ -30,7 +30,9 @@ llama_memory_hybrid::llama_memory_hybrid(
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
-    const layer_filter_cb & filter_recr) :
+    const layer_filter_cb & filter_recr,
+               const char * attn_mmap_dir,
+    const layer_filter_cb & filter_attn_mmap) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -50,7 +52,11 @@ llama_memory_hybrid::llama_memory_hybrid(
             [&](int32_t il) { return !hparams.is_recr(il); }
             : filter_attn,
         nullptr,
-        nullptr
+        nullptr,
+        "",
+        false,
+        attn_mmap_dir,
+        filter_attn_mmap
     )),
     mem_recr(new llama_memory_recurrent(
         model,
@@ -200,6 +206,10 @@ llama_pos llama_memory_hybrid::seq_pos_max_partial(llama_seq_id seq_id) const {
 int32_t llama_memory_hybrid::n_free_cells() const {
     // the recurrent state has no cells; the free-cell count is that of the attention cache
     return mem_attn->n_free_cells();
+}
+
+uint32_t llama_memory_hybrid::n_layers_in_file() const {
+    return mem_attn->n_layers_in_file();
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid::memory_breakdown() const {
